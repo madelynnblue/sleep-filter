@@ -53,10 +53,11 @@ export async function openMatroska(source, opts = {}) {
   const { Input, BlobSource, MATROSKA, WEBM } = await loadBundle();
   const blob = source instanceof Blob ? source : new Blob([source]);
 
-  let input, track;
+  let input, track, videoTrack;
   try {
     input = new Input({ source: new BlobSource(blob), formats: [MATROSKA, WEBM] });
     track = await input.getPrimaryAudioTrack();
+    videoTrack = await input.getPrimaryVideoTrack();
   } catch (e) {
     throw new Error(`cannot read this file as Matroska/WebM: ${e.message}`);
   }
@@ -84,6 +85,7 @@ export async function openMatroska(source, opts = {}) {
     channels: track.numberOfChannels,
     duration: await track.computeDuration(),
     decodable: usable,
+    hasVideo: !!videoTrack,
     rescued: rescue?.why ?? null,
     diagnosis: usable ? null : await diagnose(config),
     chunks: () => (rescue
@@ -308,6 +310,58 @@ async function* decodeRescued(track, config, codec, opts = {}) {
     // a restated config was in play.
     throw new Error(`decoding the "${codec}" track with a restated config (${config.codec}) failed: ${e.message}`);
   }
+}
+
+/**
+ * Transmux a media file to another container without re-encoding.
+ *
+ * Used for two things: the same-format export path for Matroska/WebM video
+ * (MKV -> MP4 -> cut -> MKV/WebM), and moving a cut MP4 back to MOV when the
+ * input was QuickTime. `copy: { mode: 'forced' }` turns Mediabunny's automatic
+ * "copy if possible, otherwise transcode" behaviour into "copy or refuse":
+ * losing a codec silently is worse than an export error that names the track.
+ *
+ * The intermediate MP4 is buffered in memory. That is fine for television
+ * episodes (tens of MB); multi-gigabyte inputs would want a disk-backed target.
+ *
+ * @param {Blob|Uint8Array} source
+ * @param {'mp4'|'mkv'|'webm'|'mov'} format
+ * @param {{onProgress?: (p:number)=>void}} [opts]
+ * @returns {Promise<Blob>}
+ */
+export async function remuxMedia(source, format = 'mp4', opts = {}) {
+  const { Input, ALL_FORMATS, BlobSource, Output, Conversion, BufferTarget,
+    Mp4OutputFormat, MkvOutputFormat, WebMOutputFormat, MovOutputFormat } = await loadBundle();
+  const blob = source instanceof Blob ? source : new Blob([source]);
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(blob) });
+  const outputFormat = format === 'mp4' ? new Mp4OutputFormat()
+    : format === 'mkv' ? new MkvOutputFormat()
+    : format === 'webm' ? new WebMOutputFormat()
+    : format === 'mov' ? new MovOutputFormat()
+    : (() => { throw new Error(`remuxMedia: unsupported format "${format}"`); })();
+  const output = new Output({ format: outputFormat, target: new BufferTarget() });
+  const conversion = await Conversion.init({
+    input, output,
+    tracks: 'primary',
+    copy: { mode: 'forced' },      // never silently re-encode or drop a codec
+  });
+  if (!conversion.isValid) {
+    const why = conversion.discardedTracks.map((d) => `${d.reason}${d.track?.codec ? `:${d.track.codec}` : ''}`).join(', ');
+    throw new Error(`cannot remux to ${format}: ${why || 'conversion would discard every track'}`);
+  }
+  if (conversion.discardedTracks.length) {
+    const why = conversion.discardedTracks.map((d) => `${d.reason}${d.track?.codec ? `:${d.track.codec}` : ''}`).join(', ');
+    throw new Error(`cannot remux to ${format} without dropping tracks: ${why}`);
+  }
+  if (opts.onProgress) conversion.onProgress = opts.onProgress;
+  await conversion.execute();
+  const buffer = output.target.buffer;
+  if (!buffer) throw new Error(`remux to ${format} produced no output`);
+  const type = format === 'mp4' ? 'video/mp4'
+    : format === 'mkv' ? 'video/x-matroska'
+    : format === 'webm' ? 'video/webm'
+    : 'video/quicktime';
+  return new Blob([buffer], { type });
 }
 
 /** True for codecs whose decoding needs no WebCodecs decoder. */

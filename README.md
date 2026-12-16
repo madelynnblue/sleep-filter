@@ -8,14 +8,15 @@ Sleep filter is a website that:
 
 - identifies common audio elements among a group of files
 - identifies music in files
-- cuts the above from audio
+- cuts the above from audio, or from a video's sound and picture together
 - saves the results back to a directory
 
 It works completely in your browser without any server backend.
 Nothing is uploaded anywhere.
 It's fast and pretty good.
 
-Drop some audio or video files in to the box.
+Drop some audio or video files in to the box. A video keeps its picture and its
+container when cut; the result has the music's seconds gone from both tracks.
 
 ## How it works
 
@@ -328,25 +329,54 @@ Each container needs its own handling, and each has a trap:
 | MP3 | drop frames | LAME's `Xing`/`Info` header declares the *original* length, so a 60 s cut still reports 90 s until it is rewritten |
 | WAV / AIFF | copy the header, patch three length fields | none — PCM is byte-addressable, so the cut is exact arithmetic |
 
-Matroska is the one that is not there yet. Its packets can be selected, but the
-kept ones have to be retimed into fresh clusters and Opus has to keep its
-pre-skip, or every join drifts by up to a packet. So an MKV can be analysed and
-auditioned but not cut, and says so.
+Matroska/WebM video is cut without writing a Matroska muxer here: the vendored
+mediabunny copies the packets into a temporary MP4 (no re-encode), the MP4
+cutter removes the keyframe-snapped spans, and a second copy moves the result
+back into its original container. Audio-only Matroska/WebM is still read-only —
+the audio cutter has no round-trip path.
+
+Video is cut by the same rule, with one constraint audio does not have: the
+picture can only resume on a keyframe. Every edge therefore snaps to a keyframe,
+and the page offers the two possible directions — **remove the extra scene**
+(snap outward, the default) or **keep the extra music** (snap inward). The choice
+is remembered between visits. With the 2 s GOP of the test fixture, either
+direction can add or lose up to 2 s at an edge.
+
+Sound is cut against the same edges, but AAC frames are ~21 ms and keyframes are
+seconds apart, so the two grids cannot agree exactly. The number of frames kept
+for each span comes from the *cumulative* rounded output position, not from that
+span's own end — rounding each end independently rounds every 2 s span up on a
+48 kHz track, which walked the audio a frame further ahead at every cut. The
+start frame is still chosen from the original timeline, so the sound stays on
+the right content. `test/video.mjs` measures 10.7 ms worst case at a splice,
+with the two track lengths within one audio frame of each other.
+
+The picture is copied sample for sample. `stss` is rebuilt from the surviving
+keyframes, `ctts` is carried through untouched so the B-frame pattern does not
+have to be re-derived, the track matrix and display size are preserved, and the
+edit list keeps the composition offset. The test checks that every kept span
+starts on a sync sample and that decoded frame hashes are the source's own frames
+with the removed span absent — not merely that the output plays.
+
+Export reads only the `moov` box and assembles the output from slices of the
+input `File`, so a multi-gigabyte episode is not copied into memory a second
+time. Analysis still reads the whole file; see the limitations.
 
 Tags ride along: the source's `udta` box is copied **verbatim** rather than
 re-parsed, so every atom survives whether or not the code knows what it means.
-Output keeps the input's stem and takes an extension from the container, so a
-video file comes back as `.m4a`.
+A `chpl` chapter list is the exception when the picture is kept — its timestamps
+describe the original timeline, so it is dropped. Output keeps the input's stem;
+an audio-only cut is `.m4a`, and a cut that kept its picture is `.mp4`.
 
 ## Supported formats
 
 | container | codec | analysis | cutting |
 |---|---|---|---|
-| MP4 · M4A · MOV | AAC | ✅ tested, including files with a video track | ✅ |
+| MP4 · M4A · MOV | AAC (audio), H.264 (video, tested) | ✅ tested, including files with a video track | ✅ audio; ✅ picture, keyframe-snapped |
 | FLAC | FLAC | ✅ tested | ✅ |
 | MP3 | MP3 | ✅ tested | ✅ |
 | WAV · AIFF | PCM | ✅ tested, incl. `WAVE_FORMAT_EXTENSIBLE` | ✅ |
-| MKV (Matroska) · WebM | AAC, Opus, Vorbis, FLAC, MP3, PCM, … | ✅ anything this browser can decode | ❌ no muxer |
+| MKV (Matroska) · WebM | AAC, Opus, Vorbis, FLAC, MP3, PCM, … | ✅ anything this browser can decode | ✅ video via lossless round-trip; ❌ audio-only |
 | Ogg · WMA · AVI | anything | ❌ no demuxer | ❌ |
 
 **MKV and WebM are read by a vendored demuxer, not a hand-written one.** EBML
@@ -375,10 +405,13 @@ the frames in Ogg or AVI. Those files report an error and are neither converted
 nor uploaded; there is no fallback decoder in the page (the ffmpeg path in
 `audio-decode` is Node-only and reachable only from tests).
 
-Cutting an MKV is a separate gap: cutting here means rebuilding a sample table,
-and the Matroska equivalent (packet selection with retimed clusters and Opus
-pre-skip) is not written yet. Analysis, previews and the clip player work;
-`Export…` skips such a file and says why, rather than failing obscurely.
+Cutting an MKV/WebM video takes a lossless round-trip through MP4: mediabunny's
+`Conversion` copies the encoded packets into MP4, the cutter produces the MP4,
+and a second `Conversion` writes MKV or WebM again. The round-trip is forced to
+copy; a codec that cannot be copied fails by name instead of being transcoded.
+The intermediate MP4 is buffered in memory, so this suits episode-sized files
+(the 3rd Rock MKVs are ~100 MB each) rather than multi-gigabyte video. Audio-only
+MKV/WebM remains unsupported.
 
 ## Running it
 
@@ -427,13 +460,14 @@ WebCodecs decodes MP4/AAC, the phase-1 worker pool runs and transfers its buffer
 back, phase 2 discovers and refines, and the cut writes output files.
 
 ```bash
-npm test                      # lint + hermetic regression + real-audio integration
+npm test                      # lint + hermetic regression + video-export + real-audio integration
 npm run lint                  # oxlint alone, ~4 ms
-cd audio-decode && npm test   # demux / decode / cut / format coverage
+cd audio-decode && npm test   # demux / decode / cut / format / video coverage
 ```
 
-Counts, all green: regression 59, integration 21, formats 47, cut 29, demux 41,
-decode 24.
+Counts, all green: regression 59, video-export 16, integration 21, formats 47,
+cut 29, demux 41, decode 24, video 58. The video suites generate their own
+H.264/AAC (and VP9/Opus) fixtures with ffmpeg, so they need no corpus.
 
 `npm test` begins with [oxlint](https://oxc.rs) — one devDependency, a Rust
 binary, 4 ms over the whole tree, configured by `.oxlintrc.json`. It is there
@@ -580,6 +614,22 @@ a definition body follows), so it would rather miss a use than invent one.
 - **Music under dialogue is out of scope by design** and is left in place.
 - **Detection is tuned on one show.** A second corpus would settle how much
   transfers.
+- **Video cuts are keyframe-granular, and keep the input's container.**
+  The picture cannot resume mid-GOP without re-encoding, which this pipeline does
+  not do. Outward snapping can remove up to a GOP of extra scene; inward snapping
+  can leave that much music, and when no keyframe lies inside a short cue it
+  leaves the cue entirely. Sound sits within half an AAC frame (10.7 ms at
+  48 kHz) of the picture at each splice. MKV/WebM video is exported at its
+  original format through the lossless MP4 round-trip described above; MP4, MOV
+  and M4V stay in their own format too. Tested on constant-frame-rate H.264/AAC
+  and a small VP9/Opus WebM; variable frame rate is not validated. Only the first
+  audio and first video track are kept — subtitles and extra audio tracks are
+  dropped, as they were before video was cut. Audio-only MKV/WebM cannot be cut.
+- **Analysis still reads a whole video into memory.** The export was changed to
+  build its output from file slices, but `openAudioFile` reads the file to decode
+  the audio, so a video large enough to exhaust the tab fails earlier than the
+  export. Fixing that means range-reading the `moov` and feeding WebCodecs from
+  slices, which is not written.
 - **No cross-browser testing.** `showDirectoryPicker` is Chromium-only; the page
   falls back to individual downloads elsewhere.
 - **Nothing is cached.** Every run re-decodes every file from scratch, so

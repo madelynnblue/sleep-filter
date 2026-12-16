@@ -21,8 +21,8 @@
         <p><strong>Drop episode files here</strong> — or click to choose</p>
         <p class="formats">MP4, M4A, MOV, MKV, WebM, FLAC, MP3, WAV, AIFF, PCM</p>
         <p class="formats">
-          video files work too; result will be just its audio file. MKV and WebM
-          can be analysed and previewed, but not cut yet
+          video files keep their picture and container when cut, snapped to
+          keyframes. MKV/WebM video is remuxed losslessly for export
         </p>
         <input
           id="files"
@@ -104,6 +104,36 @@
       <p class="hint" id="musicNote"></p>
       <div class="scroll"><table id="music"></table></div>
 
+      <fieldset class="features" id="videoCut" hidden>
+        <legend>Video cut edges</legend>
+        <p class="hint">
+          A video can only resume on a keyframe, and the music rarely starts on
+          one. This picks what happens to the seconds in between.
+        </p>
+        <label>
+          <input type="radio" name="videosnap" value="out" checked />
+          <span>
+            <strong>Remove the extra scene</strong>
+            <em
+              >Cut back to the keyframe before the music and forward to the one
+              after it, so the picture resumes exactly where the sound does. A
+              little of the surrounding scene goes too.</em
+            >
+          </span>
+        </label>
+        <label>
+          <input type="radio" name="videosnap" value="in" />
+          <span>
+            <strong>Keep the extra music</strong>
+            <em
+              >Cut only to keyframes inside the music. A little music is left at
+              each edge — a cue shorter than a GOP may be left entirely — but no
+              picture outside the marked span is lost.</em
+            >
+          </span>
+        </label>
+      </fieldset>
+
       <div class="row">
         <button id="export" type="button">Export…</button>
         <span class="hint" id="exportHint"></span>
@@ -118,7 +148,7 @@
           <tr>
             <th>file</th>
             <th>clips</th>
-            <th>music removed</th>
+            <th>removed</th>
             <th>output</th>
             <th></th>
           </tr>

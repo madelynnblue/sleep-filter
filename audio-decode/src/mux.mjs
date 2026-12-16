@@ -63,6 +63,13 @@ function u32blob(values) {
   return out;
 }
 
+function u64blob(values) {
+  const out = new Uint8Array(values.length * 8);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < values.length; i++) dv.setBigUint64(i * 8, BigInt(values[i]));
+  return out;
+}
+
 function box(type, ...parts) {
   const body = cat(parts);
   return cat([u32(body.length + 8), ascii(type), body]);
@@ -192,4 +199,217 @@ export function muxAudioMp4(source, track, samples, opts = {}) {
     o += s.size;
   }
   return out;
+}
+
+/* ------------------------------------------------------- multi-track mux -- */
+
+/** Collapse per-sample composition offsets into ctts runs. */
+function ctts(offsets) {
+  const version = offsets.some((o) => o < 0) ? 1 : 0;
+  const runs = [];
+  for (const o of offsets) {
+    const last = runs[runs.length - 1];
+    if (last && last.offset === o) last.count++;
+    else runs.push({ count: 1, offset: o });
+  }
+  const flat = new Array(runs.length * 2);
+  for (let i = 0; i < runs.length; i++) {
+    flat[i * 2] = runs[i].count;
+    flat[i * 2 + 1] = runs[i].offset >>> 0;
+  }
+  return fullBox('ctts', version, 0, u32(runs.length), u32blob(flat));
+}
+
+/** Sync sample table, 1-based, as the format wants it. */
+function stss(samples) {
+  const list = [];
+  for (let i = 0; i < samples.length; i++) if (samples[i].sync) list.push(i + 1);
+  return fullBox('stss', 0, 0, u32(list.length), u32blob(list));
+}
+
+/** One contiguous chunk per track: valid, simple, and all a local file needs. */
+function trackBox(track, id, chunkOffset, movieTimescale, co64) {
+  const mediaDuration = track.samples.reduce((n, s) => n + s.duration, 0);
+  const displayDuration = track.displayDuration
+    ?? Math.round((mediaDuration / track.timescale) * movieTimescale);
+  const durations = track.samples.map((s) => s.duration);
+  const offsets = track.samples.map((s) => s.cttsOffset ?? 0);
+  const hasCtts = offsets.some((o) => o !== 0);
+  const allSync = track.samples.every((s) => s.sync);
+
+  const video = track.kind === 'video';
+  const stbl = box('stbl',
+    // verbatim from the source: preserves the decoder configuration
+    track.stsdRaw,
+    stts(durations),
+    ...(hasCtts ? [ctts(offsets)] : []),
+    fullBox('stsc', 0, 0, u32(1), u32(1), u32(track.samples.length), u32(1)),
+    fullBox('stsz', 0, 0, u32(0), u32(track.samples.length),
+      u32blob(track.samples.map((s) => s.size))),
+    co64
+      ? fullBox('co64', 0, 0, u32(1), u64blob([chunkOffset]))
+      : fullBox('stco', 0, 0, u32(1), u32(chunkOffset)),
+    ...(allSync ? [] : [stss(track.samples)]));
+
+  // An edit entry is written when there is a head offset to trim, and also when
+  // the visible duration is shorter than the media (a tail trim). Without the
+  // second case a cut at the end would leave the media longer than the track.
+  const natural = Math.round((mediaDuration / track.timescale) * movieTimescale);
+  const needsEdit = track.editMediaTime > 0 || Math.abs(displayDuration - natural) > 1;
+  const edts = needsEdit
+    ? box('edts', fullBox('elst', 0, 0, u32(1),
+        u32(displayDuration), i32(track.editMediaTime), u16(1), u16(0)))
+    : null;
+
+  const minf = box('minf',
+    video
+      ? fullBox('vmhd', 0, 1, u16(0), u16(0), u16(0), u16(0))
+      : fullBox('smhd', 0, 0, u16(0), u16(0)),
+    box('dinf', fullBox('dref', 0, 0, u32(1), fullBox('url ', 0, 1))),
+    stbl);
+
+  const mdia = box('mdia',
+    fullBox('mdhd', 0, 0,
+      u32(0), u32(0),
+      u32(track.timescale),
+      u32(mediaDuration),
+      u16(0x55c4),                 // 'und'
+      u16(0)),
+    fullBox('hdlr', 0, 0, u32(0), ascii(video ? 'vide' : 'soun'),
+      new Uint8Array(12), ascii(video ? 'VideoHandler\0' : 'SoundHandler\0')),
+    minf);
+
+  return box('trak',
+    fullBox('tkhd', 0, 7,
+      u32(0), u32(0),
+      u32(id),
+      u32(0),
+      u32(displayDuration),
+      u32(0), u32(0),
+      u16(0), u16(0),
+      u16(track.volume ?? (video ? 0 : 0x0100)),
+      u16(0),
+      track.matrix?.length === 36 ? track.matrix : MATRIX,
+      u32(Math.round((track.width ?? 0) * 65536)),
+      u32(Math.round((track.height ?? 0) * 65536))),
+    ...(edts ? [edts] : []),
+    mdia);
+}
+
+/**
+ * Mux one or more already-selected tracks into a fresh MP4.
+ *
+ * This is the video counterpart of muxAudioMp4: the SampleDescription for each
+ * track is copied verbatim, the samples are copied verbatim, and only the
+ * tables are rebuilt. Video needs what audio did not: `stss` (or a player
+ * treats every frame as a keyframe), `ctts` (B-frames), the track matrix and
+ * display size, and a per-track edit list for the composition offset.
+ *
+ * Data layout is one contiguous chunk per track — [video][audio] in `mdat`.
+ * That is valid and keeps the sample table tiny; interleaving would matter for
+ * progressive download, not for a file written to disk.
+ *
+ * `source` may be a Uint8Array or a Blob/File. For a Blob the return value has
+ * `parts` (header + file slices) and no `bytes`, so a multi-gigabyte video is
+ * assembled by reference instead of being copied into memory.
+ *
+ * @param {Uint8Array|Blob} source
+ * @param {Array<object>} tracks  { kind, timescale, stsdRaw, samples, ... }
+ * @param {{movieTimescale?: number, udta?: Uint8Array}} [opts]
+ * @returns {{bytes: Uint8Array|null, parts: Array|null, header: Uint8Array, size: number}}
+ */
+export function muxMp4(source, tracks, opts = {}) {
+  const movieTimescale = opts.movieTimescale ?? 1000;
+  const udta = opts.udta ?? null;
+  if (!tracks.length) throw new Error('muxMp4: no tracks');
+  for (const t of tracks) {
+    if (!t?.stsdRaw?.length) throw new Error(`muxMp4: ${t?.kind ?? 'track'} stsdRaw is required`);
+    if (!t?.timescale) throw new Error(`muxMp4: ${t?.kind ?? 'track'} timescale is required`);
+    if (!t.samples.length) throw new Error(`muxMp4: ${t?.kind ?? 'track'} has no samples`);
+  }
+
+  const video = tracks.some((t) => t.kind === 'video');
+  const ftyp = video
+    ? box('ftyp', ascii('isom'), u32(512), ascii('isom'), ascii('iso2'), ascii('mp41'), ascii('mp42'))
+    : box('ftyp', ascii('M4A '), u32(512), ascii('M4A '), ascii('isom'), ascii('mp42'));
+
+  const payloadBytes = tracks.reduce((n, t) => n + t.samples.reduce((m, s) => m + s.size, 0), 0);
+  const wideMdat = payloadBytes + 8 > 0xffffffff;
+  const mdatHeader = wideMdat ? 16 : 8;
+  // Chunk offsets are 32-bit in stco. A file this large is already using a
+  // 64-bit mdat size; use co64 as well rather than truncating an offset.
+  const co64 = payloadBytes > 0xffffffff - 0x100000;
+
+  const buildMoov = (offsets) => {
+    const display = tracks.map((t) => t.displayDuration
+      ?? Math.round((t.samples.reduce((n, s) => n + s.duration, 0) / t.timescale) * movieTimescale));
+    const movieDuration = Math.max(...display);
+    return box('moov',
+      fullBox('mvhd', 0, 0,
+        u32(0), u32(0),
+        u32(movieTimescale),
+        u32(movieDuration),
+        u32(0x00010000),
+        u16(0x0100),
+        u16(0),
+        u32(0), u32(0),
+        MATRIX,
+        new Uint8Array(24),
+        u32(tracks.length + 1)),
+      ...tracks.map((t, i) => trackBox(t, i + 1, offsets[i], movieTimescale, co64)),
+      // after trak, where Apple puts it
+      ...(udta ? [udta] : []));
+  };
+
+  // Two passes: the moov's size does not depend on the offset values, so a
+  // placeholder pass gives the real mdat start without a fixpoint search.
+  const placeholder = new Array(tracks.length).fill(0);
+  const moovSized = buildMoov(placeholder);
+  const base = ftyp.length + moovSized.length + mdatHeader;
+
+  const offsets = [];
+  let at = base;
+  for (const t of tracks) {
+    offsets.push(at);
+    at += t.samples.reduce((n, s) => n + s.size, 0);
+  }
+  const moov = buildMoov(offsets);
+  if (moov.length !== moovSized.length) {
+    throw new Error('muxMp4: moov size changed between passes — offsets would be wrong');
+  }
+
+  const header = new Uint8Array(ftyp.length + moov.length + mdatHeader);
+  let o = 0;
+  header.set(ftyp, o); o += ftyp.length;
+  header.set(moov, o); o += moov.length;
+  if (wideMdat) {
+    header.set(u32(1), o); o += 4;
+    header.set(ascii('mdat'), o); o += 4;
+    header.set(u64(payloadBytes + 16), o);
+  } else {
+    header.set(u32(payloadBytes + 8), o); o += 4;
+    header.set(ascii('mdat'), o);
+  }
+
+  const total = base + payloadBytes;
+  const isBlob = typeof Blob !== 'undefined' && source instanceof Blob;
+  if (isBlob) {
+    const parts = [header];
+    for (const t of tracks) {
+      for (const s of t.samples) parts.push(source.slice(s.offset, s.offset + s.size));
+    }
+    return { bytes: null, parts, header, size: total };
+  }
+  if (!(source instanceof Uint8Array)) throw new TypeError('muxMp4: source must be a Uint8Array or Blob');
+  const out = new Uint8Array(total);
+  out.set(header, 0);
+  let p = base;
+  for (const t of tracks) {
+    for (const s of t.samples) {
+      if (s.offset + s.size > source.length) throw new Error('muxMp4: sample runs past the source');
+      out.set(source.subarray(s.offset, s.offset + s.size), p);
+      p += s.size;
+    }
+  }
+  return { bytes: out, parts: null, header, size: total };
 }

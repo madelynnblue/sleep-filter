@@ -13,7 +13,7 @@
 
 import {
   analyzeOne, discoverAssets, libraryFor, foregroundMusicExemplar, musicRangesFor, extractClipWav,
-  exampleRegion, renderCut, readTitleTag, outputExtensionFor, sniffContainer, throttleProgress,
+  exampleRegion, renderCutFile, readTitleTag, outputExtensionFor, sniffContainer, throttleProgress,
 } from './pipeline.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -99,7 +99,9 @@ const fmtTime = (s) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, 
 // this a stray < or & in a tag would break the row it is rendered into.
 // The container is whatever came in, so the download needs the matching type.
 const AUDIO_MIME = {
-  m4a: 'audio/mp4', mp4: 'audio/mp4', flac: 'audio/flac', mp3: 'audio/mpeg',
+  m4a: 'audio/mp4', mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime',
+  mkv: 'video/x-matroska', webm: 'video/webm',
+  flac: 'audio/flac', mp3: 'audio/mpeg',
   wav: 'audio/wav', aiff: 'audio/aiff', aif: 'audio/aiff',
 };
 const audioMime = (name) =>
@@ -300,6 +302,7 @@ function resetResults() {
   $('clips').innerHTML = '';
   $('matrix').innerHTML = '';
   $('music').innerHTML = '';
+  $('videoCut').hidden = true;
   $('results').querySelector('tbody').innerHTML = '';
   $('summary').textContent = '';
 }
@@ -564,6 +567,9 @@ async function runDetection() {
   renderMusic();
   $('verify').hidden = false;
   $('done').hidden = true;
+  // The choice only exists for files that have a picture. Hiding it when every
+  // input is audio keeps the export looking exactly as it did.
+  $('videoCut').hidden = !state.analyses.some((a) => a.info?.hasVideo);
 
   const failed = state.files.filter((f) => f.status === 'error').length;
   const bits = [`${state.analyses.length} file(s) analysed`];
@@ -937,6 +943,40 @@ $('topN').onchange = () => autoRun();
  */
 const STRICTNESS_KEY = 'sleep-filter.strictness.v1';
 
+/**
+ * What to do when a video cut edge does not land on a keyframe.
+ *
+ * `out` removes a little extra scene, so the picture resumes exactly where the
+ * sound does; `in` keeps a little extra music, so the removed span stays inside
+ * the music. The default is `out`, because the thing being removed is the thing
+ * the user asked to lose.
+ */
+const SNAP_KEY = 'sleep-filter.video-snap.v1';
+
+function snapChoice() {
+  return document.querySelector('input[name="videosnap"]:checked')?.value === 'in' ? 'in' : 'out';
+}
+
+function applySnapChoice() {
+  try { localStorage.setItem(SNAP_KEY, snapChoice()); } catch { /* no storage */ }
+}
+
+for (const el of document.querySelectorAll('input[name="videosnap"]')) {
+  el.onchange = applySnapChoice;
+}
+
+{
+  // Stored separately from the strictness knob: they are different decisions
+  // about different stages, and a user who prefers keeping music at a video
+  // edge still expects the music detector's threshold to be where they left it.
+  let saved = null;
+  try { saved = localStorage.getItem(SNAP_KEY); } catch { /* no storage */ }
+  if (saved === 'in' || saved === 'out') {
+    const el = document.querySelector(`input[name="videosnap"][value="${saved}"]`);
+    if (el) el.checked = true;
+  }
+}
+
 function strictness() {
   const raw = Number($('strictness').value);
   return Number.isFinite(raw) ? Math.min(1, Math.max(0, raw / 100)) : 0;
@@ -1238,27 +1278,31 @@ $('export').onclick = async () => {
     for (const [id, ranges] of perFile) {
       const entry = state.files.find((f) => f.id === id);
       if (!entry || !ranges.length) continue;
-      // Keep the input's stem but not its extension. An MP4 that held video
-      // comes back as audio-only, so it is an .m4a now, and a .mov never was
-      // right. The stem is what lines input and output up; the extension says
-      // what the file actually is.
+      // Keep the input's stem but not its extension. The extension says what
+      // the output actually is; video keeps its input container (MP4/MOV/MKV/
+      // WebM), while an audio-only cut is still an .m4a.
       // 64 bytes, not 16: Matroska's DocType sits at the end of the EBML
       // header, and that is what separates an .mkv from a .webm.
       const head = new Uint8Array(await entry.file.slice(0, 64).arrayBuffer());
-      // It demuxes and analyses, but nothing here can re-mux it: cutting would
-      // read the whole file into memory only to be refused, and on a video-sized
-      // MKV that is the expensive part. Skip it before that happens.
       const container = sniffContainer(head);
-      if (container === 'matroska' || container === 'webm') { uncuttable.push(entry.id); continue; }
+      const analysis = state.analyses.find((a) => a.id === id);
+      const video = !!analysis?.info?.hasVideo;
+      // Matroska/WebM video is cut through a lossless MP4 round-trip and moved
+      // back. Audio-only Matroska has no cutter yet.
+      if ((container === 'matroska' || container === 'webm') && !video) {
+        uncuttable.push(entry.id);
+        continue;
+      }
+      const format = outputExtensionFor(head, { video, name: entry.file.name });
       plan.push({
-        entry, ranges,
-        name: `${String(entry.file.name).replace(/\.[^./\\]+$/, '')}.${outputExtensionFor(head)}`,
+        entry, ranges, video, format,
+        name: `${String(entry.file.name).replace(/\.[^./\\]+$/, '')}.${format}`,
       });
     }
 
     if (!plan.length) {
       $('summary').textContent = uncuttable.length
-        ? `Cannot cut ${uncuttable.join(', ')}: Matroska/WebM output is not implemented yet.`
+        ? `Cannot cut ${uncuttable.join(', ')}: Matroska/WebM without a video track is not supported yet.`
         : 'Nothing to remove.';
       $('done').hidden = false;
       return;
@@ -1269,25 +1313,42 @@ $('export').onclick = async () => {
     const tb = $('results').querySelector('tbody');
     tb.innerHTML = '';
     let written = 0, totalRemoved = 0;
+    const failed = [];
+    const snap = snapChoice();
 
-    for (const { entry, ranges, name } of plan) {
-      const bytes = new Uint8Array(await entry.file.arrayBuffer());
-      const { bytes: out, info } = renderCut(bytes, ranges, { mode: 'remove' });
+    for (const { entry, ranges, name, video, format } of plan) {
+      let out, info;
+      try {
+        // Video is assembled from file slices rather than read into memory, so
+        // a full episode does not need twice its size in RAM to be exported.
+        ({ out, info } = await renderCutFile(entry.file, ranges, {
+          mode: 'remove', snap, video, outputFormat: format,
+        }));
+      } catch (err) {
+        // One unsupported file must not abandon the rest of the season.
+        failed.push(`${entry.id}: ${err.message}`);
+        continue;
+      }
       totalRemoved += info.removedSeconds;
 
       let where;
-      if (outDir) {
-        const h = await outDir.getFileHandle(name, { create: true });
-        const w = await h.createWritable();
-        await w.write(out);
-        await w.close();
-        where = name;
-      } else {
-        const url = URL.createObjectURL(new Blob([out], { type: audioMime(name) }));
-        const a = document.createElement('a');
-        a.href = url; a.download = name; a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 60_000);
-        where = 'downloaded';
+      try {
+        if (outDir) {
+          const h = await outDir.getFileHandle(name, { create: true });
+          const w = await h.createWritable();
+          await w.write(out);
+          await w.close();
+          where = name;
+        } else {
+          const url = URL.createObjectURL(new Blob([out], { type: audioMime(name) }));
+          const a = document.createElement('a');
+          a.href = url; a.download = name; a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 60_000);
+          where = 'downloaded';
+        }
+      } catch (err) {
+        failed.push(`${entry.id}: ${err.message}`);
+        continue;
       }
       written++;
       tb.insertAdjacentHTML('beforeend',
@@ -1297,10 +1358,11 @@ $('export').onclick = async () => {
     }
 
     $('summary').textContent =
-      `${written} file(s) written, ${totalRemoved.toFixed(0)}s of music removed.` +
+      `${written} file(s) written, ${totalRemoved.toFixed(0)}s removed.` +
       (uncuttable.length
-        ? ` ${uncuttable.length} skipped (${uncuttable.join(', ')}): Matroska/WebM output is not implemented yet.`
-        : '');
+        ? ` ${uncuttable.length} skipped (${uncuttable.join(', ')}): Matroska/WebM without a video track is not supported yet.`
+        : '') +
+      (failed.length ? ` ${failed.length} failed: ${failed.join('; ')}.` : '');
     $('done').hidden = false;
     $('done').scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (err) {

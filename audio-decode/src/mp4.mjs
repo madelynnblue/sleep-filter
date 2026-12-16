@@ -7,9 +7,9 @@
  * dependency-free instead of pulling in a 30 MB ffmpeg.wasm build for the
  * common case.
  *
- * Scope: non-fragmented MP4 with an audio track. Fragmented MP4 (moof/mvex) and
- * exotic codecs are detected and reported rather than silently mangled — the
- * caller falls back to ffmpeg.
+ * Scope: non-fragmented MP4 with an audio track and, optionally, one video
+ * track. Fragmented MP4 (moof/mvex) and exotic codecs are detected and reported
+ * rather than silently mangled — the caller falls back to ffmpeg.
  *
  * Pure JS, no dependencies, browser-safe.
  */
@@ -225,6 +225,78 @@ function parseChunkOffsets(buf, stco, co64) {
   return out;
 }
 
+/**
+ * Composition offsets (ctts): presentation time minus decode time.
+ *
+ * Needed by any video track with B-frames. AAC has no ctts, so the audio path
+ * never sees one. Negative offsets are version 1 and are sign-extended.
+ */
+function parseCtts(buf, b) {
+  if (!b) return null;
+  const version = buf[b.payload];
+  const n = u32(buf, b.payload + 4);
+  const runs = [];
+  for (let i = 0; i < n; i++) {
+    const o = b.payload + 8 + i * 8;
+    const offset = version === 1 ? (u32(buf, o + 4) | 0) : u32(buf, o + 4);
+    runs.push({ count: u32(buf, o), offset });
+  }
+  return { version, runs };
+}
+
+/** Sync sample table (stss), as 0-based sample indices. Absent means all sync. */
+function parseStss(buf, b) {
+  if (!b) return null;
+  const n = u32(buf, b.payload + 4);
+  const out = new Set();
+  for (let i = 0; i < n; i++) out.add(u32(buf, b.payload + 8 + i * 4) - 1);
+  return out;
+}
+
+/**
+ * The first non-empty edit list entry.
+ *
+ * `media_time` is both the AAC priming trim and, for video, the composition
+ * delay to skip at the head. `segment_duration` is the presentation duration in
+ * movie units, which is the authoritative duration of the *displayed* track —
+ * the media duration is longer by the priming/offset.
+ */
+function parseElst(buf, trak) {
+  const edts = findBox(buf, trak.payload, trak.end, 'edts');
+  const elst = edts && findBox(buf, edts.payload, edts.end, 'elst');
+  if (!elst || u32(buf, elst.payload + 4) < 1) return null;
+  const version = buf[elst.payload];
+  const n = u32(buf, elst.payload + 4);
+  const size = version === 1 ? 20 : 12;
+  for (let i = 0; i < n; i++) {
+    const o = elst.payload + 8 + i * size;
+    const segmentDuration = version === 1 ? u64(buf, o) : u32(buf, o);
+    const mediaTime = version === 1 ? (u64(buf, o + 8) | 0) : (u32(buf, o + 4) | 0);
+    // media_time = -1 is an empty edit: a gap to be inserted before the media.
+    // This parser models one trim at the head, so skip gaps rather than
+    // treating -1 as a real offset.
+    if (mediaTime >= 0) return { mediaTime, segmentDuration, version };
+  }
+  return null;
+}
+
+/** Track header: display size, matrix and volume. */
+function parseTkhd(buf, trak) {
+  const b = findBox(buf, trak.payload, trak.end, 'tkhd');
+  if (!b) return null;
+  const o = b.payload;
+  const version = buf[o];
+  const long = version === 1;
+  return {
+    trackId: long ? u32(buf, o + 20) : u32(buf, o + 12),
+    duration: long ? u64(buf, o + 28) : u32(buf, o + 20),
+    volume: u16(buf, o + (long ? 48 : 36)),
+    matrix: buf.slice(o + (long ? 52 : 40), o + (long ? 88 : 76)),
+    width: u32(buf, o + (long ? 88 : 76)),
+    height: u32(buf, o + (long ? 92 : 80)),
+  };
+}
+
 /** Expand stsc/stts/stsz/stco into a flat sample list. */
 function buildSamples(buf, stbl, timescale) {
   const b = (t) => findBox(buf, stbl.payload, stbl.end, t);
@@ -233,6 +305,20 @@ function buildSamples(buf, stbl, timescale) {
   const { sizes } = parseStsz(buf, b('stsz'));
   const offsets = parseChunkOffsets(buf, b('stco'), b('co64'));
   if (!stsc.length || !offsets.length || !sizes.length) return [];
+
+  const ctts = parseCtts(buf, b('ctts'));
+  const sync = parseStss(buf, b('stss'));
+  let cttsRun = 0, cttsLeft = ctts?.runs[0]?.count ?? 0;
+  const nextOffset = () => {
+    if (!ctts) return 0;
+    while (cttsLeft === 0 && cttsRun + 1 < ctts.runs.length) {
+      cttsRun++;
+      cttsLeft = ctts.runs[cttsRun].count;
+    }
+    if (cttsLeft === 0) return ctts.runs[ctts.runs.length - 1]?.offset ?? 0;
+    cttsLeft--;
+    return ctts.runs[cttsRun].offset;
+  };
 
   const samples = new Array(sizes.length);
   let si = 0;
@@ -258,7 +344,12 @@ function buildSamples(buf, stbl, timescale) {
     for (let k = 0; k < spc && si < sizes.length; k++) {
       const size = sizes[si];
       const delta = nextDelta();
-      samples[si] = { offset: off, size, timestamp: t, duration: delta };
+      const ctsOffset = nextOffset();
+      samples[si] = {
+        offset: off, size, timestamp: t, duration: delta,
+        ctsOffset, cts: t + ctsOffset,
+        sync: sync ? sync.has(si) : true,
+      };
       off += size;
       t += delta;
       si++;
@@ -270,6 +361,7 @@ function buildSamples(buf, stbl, timescale) {
     if (!s) continue;
     s.timestampUs = Math.round(s.timestamp * us);
     s.durationUs = Math.round(s.duration * us);
+    s.ctsUs = Math.round(s.cts * us);
   }
   return samples.filter(Boolean);
 }
@@ -278,10 +370,21 @@ function buildSamples(buf, stbl, timescale) {
 
 const AUDIO_SAMPLE_ENTRIES = new Set(['mp4a', 'Opus', 'fLaC', 'alac', 'ac-3', 'ec-3', 'twos', 'sowt', 'lpcm']);
 
+/**
+ * Video sample entries that can be copied through a cut without understanding
+ * the codec. `encv` is listed because it must be *recognised* — an encrypted
+ * track cannot be re-muxed blindly, and saying so is better than writing a
+ * file whose picture nobody can decode.
+ */
+const VIDEO_SAMPLE_ENTRIES = new Set([
+  'avc1', 'avc3', 'hvc1', 'hev1', 'av01', 'vp08', 'vp09', 'mp4v', 'encv', 'dvhe', 'dvh1',
+]);
+
 const ENTRY_CODEC = {
   Opus: 'opus', fLaC: 'flac', alac: 'alac', 'ac-3': 'ac-3', 'ec-3': 'ec-3',
   twos: 'pcm-s16be', sowt: 'pcm-s16le', lpcm: 'pcm',
 };
+
 
 /**
  * Find a codec-config box inside an AudioSampleEntry, whatever layout it uses.
@@ -345,7 +448,18 @@ function parseAudioSampleEntry(buf, entry) {
   };
 }
 
-function parseTrack(buf, trak) {
+function parseVideoSampleEntry(buf, entry) {
+  // VisualSampleEntry: 6 reserved + data_reference_index, then 2+2+12
+  // predefined/reserved fields, then width, height, resolutions, ...
+  return {
+    codec: entry.type,
+    sampleEntry: entry.type,
+    width: u16(buf, entry.payload + 24),
+    height: u16(buf, entry.payload + 26),
+  };
+}
+
+function parseTrack(buf, trak, movieTimescale) {
   const mdia = findBox(buf, trak.payload, trak.end, 'mdia');
   if (!mdia) return null;
   const hdlr = findBox(buf, mdia.payload, mdia.end, 'hdlr');
@@ -370,7 +484,7 @@ function parseTrack(buf, trak) {
   if (!stbl) return { handler, timescale, duration };
 
   const stsd = findBox(buf, stbl.payload, stbl.end, 'stsd');
-  let audio = null;
+  let audio = null, video = null;
   if (stsd) {
     const count = u32(buf, stsd.payload + 4);
     let p = stsd.payload + 8;
@@ -378,38 +492,56 @@ function parseTrack(buf, trak) {
       const size = u32(buf, p);
       const type = fourcc(buf, p + 4);
       const entry = { type, payload: p + 8, end: p + size };
-      if (AUDIO_SAMPLE_ENTRIES.has(type)) { audio = parseAudioSampleEntry(buf, entry); break; }
+      if (!audio && AUDIO_SAMPLE_ENTRIES.has(type)) audio = parseAudioSampleEntry(buf, entry);
+      else if (!video && VIDEO_SAMPLE_ENTRIES.has(type)) video = parseVideoSampleEntry(buf, entry);
       p += size;
     }
   }
 
-  // Edit list: the first entry's media_time is the AAC priming trim. Without
-  // it a re-muxed file decodes offset by the encoder delay (measured: 2048
-  // media units, enough to make otherwise-identical audio differ completely).
-  let editMediaTime = 0;
-  const edts = findBox(buf, trak.payload, trak.end, 'edts');
-  if (edts) {
-    const elst = findBox(buf, edts.payload, edts.end, 'elst');
-    if (elst && u32(buf, elst.payload + 4) >= 1) {
-      const version = buf[elst.payload];
-      editMediaTime = version === 1
-        ? (u32(buf, elst.payload + 16) | 0)
-        : (u32(buf, elst.payload + 12) | 0);
-    }
-  }
+  // Edit list: the first entry's media_time is the AAC priming trim (and, for
+  // video, the composition delay to skip). Without it a re-muxed file decodes
+  // offset by the encoder delay. segment_duration is the visible length.
+  const elst = parseElst(buf, trak);
+  const editMediaTime = elst?.mediaTime ?? 0;
+  const displayDurationUs = elst && movieTimescale
+    ? Math.round((elst.segmentDuration / movieTimescale) * 1e6)
+    : null;
 
-  const samples = audio ? buildSamples(buf, stbl, timescale || 1) : [];
+  const tkhd = parseTkhd(buf, trak);
+  const samples = (audio || video) ? buildSamples(buf, stbl, timescale || 1) : [];
   // Keep the SampleDescription verbatim: re-muxing can then reuse the decoder
   // configuration byte-for-byte instead of re-serialising esds and risking a
   // subtly different config.
   const stsdRaw = stsd ? buf.slice(stsd.start, stsd.end) : null;
-  return { handler, timescale, duration, audio, samples, stsdRaw, editMediaTime };
+
+  if (video) {
+    video = {
+      ...video,
+      width: (tkhd?.width ? tkhd.width >>> 16 : 0) || video.width,
+      height: (tkhd?.height ? tkhd.height >>> 16 : 0) || video.height,
+      encrypted: video.sampleEntry === 'encv',
+    };
+  }
+
+  return {
+    handler, timescale, duration, audio, video, samples, stsdRaw, editMediaTime,
+    displayDurationUs, trackId: tkhd?.trackId ?? 0,
+    matrix: tkhd?.matrix ?? null, volume: tkhd?.volume ?? 0,
+  };
 }
 
 /**
  * Demux an MP4/M4A buffer.
- * @param {Uint8Array} buf  the whole file
- * @returns {{ container, fragmented, durationUs, track, samples, warnings }}
+ *
+ * Returns the first audio track in `track`/`samples` — the shape every audio
+ * caller already expects — and, when the file carries one, the first video
+ * track separately in `video`/`videoSamples`. A video-only file is allowed: it
+ * is not decodable as audio, but its picture can still be re-muxed.
+ *
+ * @param {Uint8Array} buf  the whole file (or just its `moov` box: sample
+ *   offsets stay absolute, which is what lets a video be cut without reading
+ *   its `mdat` into memory)
+ * @returns {{ container, fragmented, durationUs, track, samples, video, videoSamples, warnings }}
  */
 export function demuxMp4(buf) {
   const warnings = [];
@@ -419,26 +551,42 @@ export function demuxMp4(buf) {
   const fragmented = !!findBox(buf, moov.payload, moov.end, 'mvex');
   if (fragmented) warnings.push('fragmented MP4 (mvex present) — sample tables live in moof boxes, not supported');
 
-  let chosen = null;
+  const mvhd = findBox(buf, moov.payload, moov.end, 'mvhd');
+  let movieTimescale = 1000;
+  if (mvhd) {
+    const v = buf[mvhd.payload];
+    movieTimescale = v === 1 ? u32(buf, mvhd.payload + 20) : u32(buf, mvhd.payload + 12);
+  }
+  if (!movieTimescale) movieTimescale = 1000;
+
+  let chosenAudio = null, chosenVideo = null;
   const all = [];
   for (const trak of boxes(buf, moov.payload, moov.end)) {
     if (trak.type !== 'trak') continue;
-    const t = parseTrack(buf, trak);
+    const t = parseTrack(buf, trak, movieTimescale);
     if (!t) continue;
     all.push(t);
-    if (!chosen && t.handler === 'soun' && t.samples.length) chosen = t;
+    if (!chosenAudio && t.handler === 'soun' && t.audio && t.samples.length) chosenAudio = t;
+    // A single-frame video track is cover art or a thumbnail, not a picture to
+    // cut. Treating it as video would make an ordinary tagged M4A impossible to
+    // export, because every cut would remove its only frame.
+    if (!chosenVideo && t.handler === 'vide' && t.video && t.samples.length > 1) chosenVideo = t;
   }
-  if (!chosen) {
+  if (!chosenAudio && !chosenVideo) {
     const handlers = all.map((t) => t.handler).join(', ') || 'none';
-    throw new Error(`no decodable audio track found (track handlers: ${handlers})`);
+    throw new Error(`no decodable audio or video track found (track handlers: ${handlers})`);
   }
-  if (chosen.audio && !chosen.audio.codec) {
-    warnings.push(`unrecognised audio sample entry "${chosen.audio.sampleEntry}" — codec string unknown`);
+  if (chosenAudio?.audio && !chosenAudio.audio.codec) {
+    warnings.push(`unrecognised audio sample entry "${chosenAudio.audio.sampleEntry}" — codec string unknown`);
+  }
+  if (chosenVideo?.video.encrypted) {
+    warnings.push('encrypted video track — its picture cannot be re-muxed');
   }
 
-  const durationUs = chosen.timescale
-    ? Math.round((chosen.duration / chosen.timescale) * 1e6)
-    : (chosen.samples.at(-1)?.timestampUs ?? 0) + (chosen.samples.at(-1)?.durationUs ?? 0);
+  const timingTrack = chosenAudio ?? chosenVideo;
+  const durationUs = timingTrack.timescale
+    ? Math.round((timingTrack.duration / timingTrack.timescale) * 1e6)
+    : (timingTrack.samples.at(-1)?.timestampUs ?? 0) + (timingTrack.samples.at(-1)?.durationUs ?? 0);
 
   const udta = findBox(buf, moov.payload, moov.end, 'udta');
 
@@ -446,23 +594,48 @@ export function demuxMp4(buf) {
     container: 'mp4',
     fragmented,
     durationUs,
+    movieTimescale,
     // iTunes-style tags, chapters and whatever else the file carries in udta.
     // Handed to the muxer as raw bytes: re-serialising a tag list means
     // understanding every atom type, and anything unrecognised would be silently
     // dropped.
     udtaRaw: udta ? buf.subarray(udta.start, udta.end) : null,
-    track: {
-      codec: chosen.audio?.codec ?? null,
-      sampleRate: chosen.audio?.sampleRate ?? 0,
-      channels: chosen.audio?.channels ?? 0,
-      description: chosen.audio?.description ?? null,
-      sampleCount: chosen.samples.length,
+    track: chosenAudio ? {
+      codec: chosenAudio.audio?.codec ?? null,
+      sampleRate: chosenAudio.audio?.sampleRate ?? 0,
+      channels: chosenAudio.audio?.channels ?? 0,
+      description: chosenAudio.audio?.description ?? null,
+      sampleCount: chosenAudio.samples.length,
       // enough to re-mux this track without touching the codec config
-      timescale: chosen.timescale,
-      stsdRaw: chosen.stsdRaw,
-      editMediaTime: chosen.editMediaTime ?? 0,
-    },
-    samples: chosen.samples,
+      timescale: chosenAudio.timescale,
+      stsdRaw: chosenAudio.stsdRaw,
+      editMediaTime: chosenAudio.editMediaTime ?? 0,
+      displayDurationUs: chosenAudio.displayDurationUs,
+      trackId: chosenAudio.trackId,
+      volume: chosenAudio.volume,
+    } : null,
+    samples: chosenAudio?.samples ?? [],
+    // Video is kept as its own field rather than folded into `track`: every
+    // existing caller means "the audio track" by that name, and the cut path
+    // needs the two tracks' timestamps to stay separately addressable.
+    video: chosenVideo ? {
+      codec: chosenVideo.video.codec,
+      sampleEntry: chosenVideo.video.sampleEntry,
+      width: chosenVideo.video.width,
+      height: chosenVideo.video.height,
+      encrypted: chosenVideo.video.encrypted,
+      sampleCount: chosenVideo.samples.length,
+      syncCount: chosenVideo.samples.reduce((n, s) => n + (s.sync ? 1 : 0), 0),
+      timescale: chosenVideo.timescale,
+      duration: chosenVideo.duration,
+      displayDurationUs: chosenVideo.displayDurationUs,
+      stsdRaw: chosenVideo.stsdRaw,
+      editMediaTime: chosenVideo.editMediaTime ?? 0,
+      trackId: chosenVideo.trackId,
+      matrix: chosenVideo.matrix,
+      volume: chosenVideo.volume,
+    } : null,
+    videoSamples: chosenVideo?.samples ?? [],
     warnings,
   };
 }

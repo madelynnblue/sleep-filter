@@ -23,11 +23,12 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node test/matroska.mjs && node test/demux.mjs && node test/decode.mjs && node --max-old-space-size=4096 test/cut.mjs",
+    "test": "node test/matroska.mjs && node test/demux.mjs && node test/decode.mjs && node test/video.mjs && node --max-old-space-size=4096 test/cut.mjs",
     "test:demux": "node test/demux.mjs --all",
     "test:decode": "node test/decode.mjs",
     "test:cut": "node test/cut.mjs",
-    "test:matroska": "node test/matroska.mjs"
+    "test:matroska": "node test/matroska.mjs",
+    "test:video": "node test/video.mjs"
   },
   "keywords": [
     "webcodecs",

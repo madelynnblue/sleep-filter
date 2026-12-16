@@ -13,8 +13,8 @@
 import { EpisodeAnalyzer, Library, segmentEpisode, segmentBySeries, segmentHasDialog, DIALOG_THRESHOLD } from './src/index.mjs';
 import { FEATURE_NAMES, NFEAT } from './src/features.mjs';
 import {
-  openAudioFile, cutAudio, rangesFromSegments, readTagsFromMoov, outputExtensionFor,
-  sniffContainer,
+  openAudioFile, cutFile, cutMp4File, remuxMedia, rangesFromSegments, readTagsFromMoov,
+  outputExtensionFor, sniffContainer,
 } from './audio-decode/src/index.mjs';
 
 export { outputExtensionFor, sniffContainer };
@@ -329,7 +329,60 @@ function withExtraDetectors(ep, ranges, base, segOpts) {
 
 /** Cut and re-mux one file. Returns encoded bytes. */
 export function renderCut(sourceBytes, ranges, opts = {}) {
-  return cutAudio(sourceBytes, ranges, opts);
+  return cutFile(sourceBytes, ranges, opts);
+}
+
+/**
+ * Cut a file held as a Blob/File.
+ *
+ * Video goes through `cutMp4File`, which reads only the `moov` box and assembles
+ * the output from file slices — a multi-gigabyte episode never has its `mdat`
+ * copied into memory. Everything else is small enough to take the byte path.
+ *
+ * @returns {Promise<{out: Blob|Uint8Array, info: object}>}
+ */
+export async function renderCutFile(source, ranges, opts = {}) {
+  const isBlob = typeof Blob !== 'undefined' && source instanceof Blob;
+  const blob = isBlob ? source : new Blob([source]);
+  const head = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+  const container = opts.container ?? sniffContainer(head);
+  const ebml = container === 'matroska' || container === 'webm';
+
+  if (opts.video && ebml) {
+    // Our cutter works on ISO-BMFF sample tables. An MKV/WebM video is moved
+    // through MP4 losslessly, cut there, and moved back to its own container:
+    // this is why the output can be the same format as the input without
+    // writing a Matroska muxer ourselves. The conversions are forced copies;
+    // a codec that cannot be copied fails loudly rather than being transcoded.
+    const mp4 = await remuxMedia(blob, 'mp4');
+    const cut = await cutMp4File(mp4, ranges, { ...opts, video: true });
+    const target = container === 'webm' ? 'webm' : 'mkv';
+    const out = await remuxMedia(cut.out, target);
+    return {
+      out,
+      info: { ...cut.info, container, outputExtension: target },
+    };
+  }
+
+  if (opts.video && container === 'mp4') {
+    const cut = await cutMp4File(blob, ranges, opts);
+    if (opts.outputFormat === 'mov') {
+      const out = await remuxMedia(cut.out, 'mov');
+      return { out, info: { ...cut.info, container: 'mov', outputExtension: 'mov' } };
+    }
+    if (opts.outputFormat === 'm4v') {
+      return { out: cut.out, info: { ...cut.info, outputExtension: 'm4v' } };
+    }
+    return { out: cut.out, info: cut.info };
+  }
+
+  // The slice-based video path only makes sense for a File/Blob. An ArrayBuffer
+  // has no size and would silently read as zero, so take the byte path there.
+  const bytes = source instanceof Uint8Array
+    ? source
+    : new Uint8Array(await source.arrayBuffer());
+  const { bytes: out, info } = cutFile(bytes, ranges, opts);
+  return { out, info };
 }
 
 /* ------------------------------------------------------------- preview -- */

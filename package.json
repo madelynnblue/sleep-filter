@@ -18,7 +18,7 @@
   "sideEffects": false,
   "engines": { "node": ">=18" },
   "scripts": {
-    "test": "npm run lint && node test/regression.mjs && node test/integration.mjs",
+    "test": "npm run lint && node test/regression.mjs && node test/video-export.mjs && node test/integration.mjs",
     "test:unit": "node test/regression.mjs",
     "test:integration": "node test/integration.mjs",
     "spike": "node spike/run-node.mjs",

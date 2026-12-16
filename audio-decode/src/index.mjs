@@ -23,7 +23,7 @@ import { demuxFlac, muxFlac } from './flac.mjs';
 import { demuxMp3, muxMp3 } from './mp3.mjs';
 import { demuxWav, demuxAiff, decodePcm, selectPcmFrames, muxPcm } from './pcm.mjs';
 import { decodeWithWebCodecs } from './webcodecs.mjs';
-import { openMatroska, isNativePcm } from './matroska.mjs';
+import { openMatroska, isNativePcm, remuxMedia } from './matroska.mjs';
 import { readSource, writeTempFile, HEAD_BYTES } from './source.mjs';
 
 export { sniffContainer, MP4_EXTENSIONS } from './container.mjs';
@@ -32,11 +32,12 @@ export { demuxFlac, muxFlac } from './flac.mjs';
 export { demuxMp3, muxMp3 } from './mp3.mjs';
 export { demuxWav, demuxAiff, decodePcm, selectPcmFrames, muxPcm } from './pcm.mjs';
 export { decodeWithWebCodecs, decodeMp4WithWebCodecs, audioDataToChunk } from './webcodecs.mjs';
-export { openMatroska, isNativePcm } from './matroska.mjs';
+export { openMatroska, isNativePcm, remuxMedia } from './matroska.mjs';
 export { readSource } from './source.mjs';
-export { muxAudioMp4 } from './mux.mjs';
+export { muxAudioMp4, muxMp4 } from './mux.mjs';
 export {
-  cutAudio, selectSamples, normalizeRanges, rangesFromSegments, outputExtensionFor,
+  cutAudio, cutVideo, cutMp4File, cutFile, planVideoCut,
+  selectSamples, normalizeRanges, rangesFromSegments, outputExtensionFor,
 } from './cut.mjs';
 
 const isNode = () => typeof process !== 'undefined' && !!process.versions?.node;
@@ -78,7 +79,7 @@ function builtInViable(bytes, head, opts) {
       : container === 'mp3' ? demuxMp3(bytes)
       : container === 'wav' ? demuxWav(bytes)
       : demuxAiff(bytes);
-    if (demuxed.fragmented || !demuxed.track.codec || !demuxed.track.sampleCount) {
+    if (demuxed.fragmented || !demuxed.track?.codec || !demuxed.track.sampleCount) {
       return { container, reason: demuxed.fragmented ? 'fragmented MP4' : 'no usable audio track' };
     }
     return { container, demuxed };
@@ -146,6 +147,10 @@ export async function openAudioFile(source, opts = {}) {
             channels: t.channels,
             duration: viable.demuxed.durationUs / 1e6,
             sampleCount: t.sampleCount,
+            // The page uses this to decide whether the export keeps a picture
+            // and to name the output. Known exactly on this path; the ffmpeg
+            // backend (Node only) does not report it.
+            hasVideo: !!viable.demuxed.video,
           },
           // PCM has nothing to decode: the bytes are the samples, so it skips
           // WebCodecs entirely rather than inventing a codec string for it.
@@ -207,6 +212,7 @@ export async function openAudioFile(source, opts = {}) {
       sampleRate: probed?.sampleRate ?? 0,
       channels: probed?.channels ?? 0,
       duration: probed?.duration ?? 0,
+      hasVideo: null,
     },
     chunks: () => ff.decodeWithFfmpeg(path, opts),
     _tempPath: res.path ? null : path,
@@ -230,6 +236,7 @@ function matroskaResult(matroska, name) {
       sampleRate: matroska.sampleRate,
       channels: matroska.channels,
       duration: matroska.duration,
+      hasVideo: matroska.hasVideo ?? null,
     },
     chunks: matroska.chunks,
     // Private, like the ffmpeg path's _tempPath: which restated decoder config
