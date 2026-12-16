@@ -201,114 +201,107 @@ function robustSpan(times, frac = 0.85) {
 }
 
 /** Candidate reference indices: medoid, most hashes, plus spread picks. */
-function chooseReferences(maps, episodes, k) {
+function chooseReferences(maps, episodes, k, df) {
   const n = maps.length;
   const out = [];
   const push = (i) => { if (i >= 0 && i < n && !out.includes(i)) out.push(i); };
 
   push(episodes.findIndex((e) => e.referenceHint === true)); // explicit hint wins
+  // The medoid's score is the total number of shared hashes with every other
+  // episode. Counting that pairwise is O(episodes² × hashes); it is also just
+  // the sum over each hash in an episode of (document frequency - 1), which is
+  // exactly the same number and costs one pass over the maps.
   let bestMedoid = 0, bestScore = -1;
   for (let i = 0; i < n; i++) {
     let s = 0;
-    for (let j = 0; j < n; j++) {
-      if (i === j) continue;
-      const [small, big] = maps[i].size <= maps[j].size ? [maps[i], maps[j]] : [maps[j], maps[i]];
-      for (const h of small.keys()) if (big.has(h)) s++;
-    }
+    for (const h of maps[i].keys()) s += (df.get(h) || 1) - 1;
     if (s > bestScore) { bestScore = s; bestMedoid = i; }
   }
   push(bestMedoid);
   let mostHashes = 0;
   for (let i = 1; i < n; i++) if (maps[i].size > maps[mostHashes].size) mostHashes = i;
   push(mostHashes);
+  // The medoid and the map with the most hashes are often from the same
+  // middle stretch of a long show. Include the first and last episode too, so
+  // an asset that only survives in one end of the corpus (different seasons,
+  // opening vs closing themes) still has a reference that contains it.
+  push(0);
+  push(n - 1);
   for (let t = 1; t < k; t++) push(Math.round((t * n) / k) % n);
   for (let i = 0; i < n && out.length < k; i++) push(i);
   return out.slice(0, k);
 }
 
-/** Run the consensus test with a given reference and aggregate into assets. */
-function extractForReference(episodes, maps, ref, cfg) {
-  const { minVotes, refineFrames, minDensity, minSupport, maxPeaksPerPair, absentVoteFrac,
-          maxOccurrenceSeconds } = cfg;
-  const N = episodes.length;
-  const refEp = episodes[ref];
-  const peaks = [];
-
-  for (let j = 0; j < N; j++) {
-    if (j === ref) continue;
-    const jMap = maps[j];
-    // delta bin -> Map(hash -> [tRef, tOther]).
-    // Counting DISTINCT hashes matters: one repetitive hash can contribute many
-    // (ta,tb) pairs to the same bin and fake a huge peak.
-    const bins = new Map();
-    for (const [h, tsRef] of maps[ref]) {
-      const tsJ = jMap.get(h);
-      if (!tsJ) continue;
-      for (const ta of tsRef) {
-        for (const tb of tsJ) {
-          const d = ta - tb;
-          let m = bins.get(d);
-          if (!m) { m = new Map(); bins.set(d, m); }
-          if (!m.has(h)) m.set(h, [ta, tb]);
-        }
+/** Peaks for one ordered episode pair (reference, other). */
+export function peaksForPair(ref, other, cfg) {
+  const { minVotes, refineFrames, maxPeaksPerPair } = cfg;
+  const bins = new Map();
+  for (const [h, tsRef] of ref.map) {
+    const tsJ = other.map.get(h);
+    if (!tsJ) continue;
+    for (const ta of tsRef) {
+      for (const tb of tsJ) {
+        const d = ta - tb;
+        let m = bins.get(d);
+        if (!m) { m = new Map(); bins.set(d, m); }
+        if (!m.has(h)) m.set(h, [ta, tb]);
       }
-    }
-
-    // Adaptive threshold. An absolute minVotes is meaningless across corpora:
-    // with 19 episodes the per-bin noise floor sat well above it and every bin
-    // looked like a peak, so require a bin to stand out from its own histogram.
-    let dmin = Infinity, dmax = -Infinity, total = 0;
-    for (const [d, m] of bins) {
-      if (d < dmin) dmin = d;
-      if (d > dmax) dmax = d;
-      total += m.size;
-    }
-    const nBins = Math.max(dmax - dmin + 1, 1);
-    const mean = total / nBins;
-    const thr = Math.max(minVotes, mean + 5 * Math.sqrt(mean));
-
-    // Only the strongest few bins per pair. Real assets are found by consensus
-    // across episodes, so a stray peak from one atypical pair cannot reach the
-    // support threshold on its own.
-    const ranked = [...bins.entries()]
-      .filter(([, m]) => m.size >= thr)
-      .sort((a, b) => b[1].size - a[1].size)
-      .slice(0, maxPeaksPerPair);
-
-    const taken = [];
-    for (const [d] of ranked) {
-      if (taken.some((t) => Math.abs(t - d) <= refineFrames * 2)) continue;
-      taken.push(d);
-      const members = new Map();
-      for (let dd = d - refineFrames; dd <= d + refineFrames; dd++) {
-        const m2 = bins.get(dd);
-        if (!m2) continue;
-        for (const [h, pair] of m2) if (!members.has(h)) members.set(h, pair);
-      }
-      const tRefs = [], tJs = [];
-      for (const [, pair] of members) { tRefs.push(pair[0]); tJs.push(pair[1]); }
-      const rs = robustSpan(tRefs);
-      const os = robustSpan(tJs);
-      if (!rs || !os) continue;
-      peaks.push({
-        refId: refEp.id,
-        otherId: episodes[j].id,
-        otherIndex: j,
-        delta: d / refEp.frameRate,
-        votes: members.size,
-        threshold: thr,
-        tRefStart: rs.start / refEp.frameRate,
-        tRefEnd: rs.end / refEp.frameRate,
-        tOtherStart: os.start / episodes[j].frameRate,
-        tOtherEnd: os.end / episodes[j].frameRate,
-      });
     }
   }
 
-  // ---- aggregate peaks into assets ----
-  // Group by OVERLAP of the reference span, not by proximity of the start.
-  // Proximity chained: peaks at 2:31, 2:34, 2:37 ... each within tolerance of
-  // the running minimum, which merged unrelated cues into one giant asset.
+  // Adaptive threshold: an absolute minVotes is meaningless across corpora.
+  let dmin = Infinity, dmax = -Infinity, total = 0;
+  for (const [d, m] of bins) {
+    if (d < dmin) dmin = d;
+    if (d > dmax) dmax = d;
+    total += m.size;
+  }
+  const nBins = Math.max(dmax - dmin + 1, 1);
+  const mean = total / nBins;
+  const thr = Math.max(minVotes, mean + 5 * Math.sqrt(mean));
+
+  const ranked = [...bins.entries()]
+    .filter(([, m]) => m.size >= thr)
+    .sort((a, b) => b[1].size - a[1].size)
+    .slice(0, maxPeaksPerPair);
+
+  const peaks = [];
+  const taken = [];
+  for (const [d] of ranked) {
+    if (taken.some((t) => Math.abs(t - d) <= refineFrames * 2)) continue;
+    taken.push(d);
+    const members = new Map();
+    for (let dd = d - refineFrames; dd <= d + refineFrames; dd++) {
+      const m2 = bins.get(dd);
+      if (!m2) continue;
+      for (const [h, pair] of m2) if (!members.has(h)) members.set(h, pair);
+    }
+    const tRefs = [], tJs = [];
+    for (const [, pair] of members) { tRefs.push(pair[0]); tJs.push(pair[1]); }
+    const rs = robustSpan(tRefs);
+    const os = robustSpan(tJs);
+    if (!rs || !os) continue;
+    peaks.push({
+      refId: ref.id,
+      otherId: other.id,
+      otherIndex: other.index,
+      delta: d / ref.frameRate,
+      votes: members.size,
+      threshold: thr,
+      tRefStart: rs.start / ref.frameRate,
+      tRefEnd: rs.end / ref.frameRate,
+      tOtherStart: os.start / other.frameRate,
+      tOtherEnd: os.end / other.frameRate,
+    });
+  }
+  return peaks;
+}
+
+/** Aggregate per-pair peaks for one reference into candidates. */
+export function aggregatePeaks(episodes, refIndex, peaks, cfg) {
+  const { minDensity, minSupport, absentVoteFrac, maxOccurrenceSeconds } = cfg;
+  const N = episodes.length;
+  const refEp = episodes[refIndex];
   const sorted = peaks.slice().sort((a, b) => b.votes - a.votes);
   const assets = [];
   for (const p of sorted) {
@@ -333,28 +326,15 @@ function extractForReference(episodes, maps, ref, cfg) {
   const candidates = [];
   for (const a of assets) {
     const density = a.votes / Math.max(a.refEnd - a.refStart, 0.001);
-    if (density < minDensity) continue;   // scattered votes are not an asset
+    if (density < minDensity) continue;
 
     const all = [...a.members.values()];
     all.push({ id: refEp.id, start: a.refStart, end: a.refEnd, votes: a.votes, delta: 0, isReference: true });
     all.sort((x, y) => x.start - y.start);
 
-    // Presence vs absence.
-    //
-    // An episode that simply does NOT contain the asset still gets *some*
-    // best-matching peak, so counting it as support overstates confidence and
-    // its bogus span corrupts the asset's statistics. Episodes whose evidence
-    // is far weaker than the median are therefore marked ABSENT and excluded
-    // from every statistic, rather than handed a fabricated position.
     const vs = all.map((e) => e.votes).sort((x, y) => x - y);
     const medianVotes = vs[vs.length >> 1];
     const cutoff = Math.max(2, absentVoteFrac * medianVotes);
-    // An occurrence whose matched extent is far longer than a clip was not
-    // located: the votes smeared across the episode rather than clustering on
-    // one asset. Marking it absent keeps it out of the asset's statistics AND
-    // out of the cut. That asymmetry is the point — an episode wrongly marked
-    // present loses minutes of dialogue to the cutter, while one wrongly marked
-    // absent merely keeps its music.
     for (const e of all) {
       e.present = (!!e.isReference || e.votes >= cutoff) &&
                   (e.end - e.start) <= maxOccurrenceSeconds;
@@ -404,11 +384,26 @@ function extractForReference(episodes, maps, ref, cfg) {
   return { candidates, peaks, referenceId: refEp.id, score };
 }
 
+/** Sequential helper: run one reference trial. */
+function extractForReference(episodes, maps, ref, cfg) {
+  const refEp = episodes[ref];
+  const refEntry = { index: ref, id: refEp.id, frameRate: refEp.frameRate, map: maps[ref] };
+  const peaks = [];
+  for (let j = 0; j < episodes.length; j++) {
+    if (j === ref) continue;
+    const ep = episodes[j];
+    peaks.push(...peaksForPair(refEntry, {
+      index: j, id: ep.id, frameRate: ep.frameRate, map: maps[j],
+    }, cfg));
+  }
+  return aggregatePeaks(episodes, ref, peaks, cfg);
+}
+
 /**
  * Discover all recurring audio assets across a set of fingerprinted episodes.
  * @param {Array<{id, hashTimes, frameRate, duration}>} episodes
  */
-export function discover(episodes, opts = {}) {
+export function prepareDiscovery(episodes, opts = {}) {
   const {
     // Fraction of episodes a hash must appear in before it is even considered.
     // This is a PRE-FILTER, and it is the thing that hides partial-support
@@ -416,26 +411,15 @@ export function discover(episodes, opts = {}) {
     // Lower it to find "the N most common clips" rather than "the one asset
     // that is in everything".
     minDf = 0.2,
-    // Absolute floor on how many episodes a candidate asset must appear in.
-    // More interpretable than a fraction when you care about partial support.
     minSupportCount = 3,
-    rankBy = 'support',   // 'support' (most common first) | 'kind' (theme first)
-    maxAssets = null,     // keep only the top N candidates
-    minVotes = 12,        // floor for the adaptive peak threshold
-    maxOccur = 3,         // occurrences per hash used when voting
-    refineFrames = 2,     // frames either side of a peak counted as the same asset
-    minDensity = 4,       // votes per second inside the asset span
-    // An episode is "absent" if its best evidence is weaker than this fraction
-    // of the median. Resilience to a few episodes missing the asset entirely.
+    minVotes = 12,
+    maxOccur = 3,
+    refineFrames = 2,
+    minDensity = 4,
     absentVoteFrac = 0.25,
-    // Longest a single occurrence can plausibly be. The landmark votes for one
-    // occurrence normally cluster tightly — on this corpus every real theme
-    // occurrence measures 11.2s — but when a small corpus lets generic content
-    // clear the adaptive peak threshold, the votes smear instead and the
-    // densest-85% window stretches to minutes.
     maxOccurrenceSeconds = 90,
-    maxPeaksPerPair = 5,  // strongest bins considered per episode pair
-    referenceTrials = 4,  // candidate references tried; best run wins
+    maxPeaksPerPair = 5,
+    referenceTrials = 5,
     referenceIndex = null,
   } = opts;
 
@@ -454,28 +438,34 @@ export function discover(episodes, opts = {}) {
     return m;
   });
 
-  // An absolute floor has to account for how many episodes there are. Requiring
-  // three episodes' support cannot be met at all by a two- or three-file run,
-  // however clean the match — and at three files the theme IS located cleanly
-  // (11.1s span, 632 mean votes) while only two episodes carry it, because the
-  // third is legitimately marked absent.
-  //
-  // So on a tiny corpus a majority is enough; from four files up this is exactly
-  // the old constant of 3, leaving full-season behaviour untouched.
   const minSupport = Math.max(2, Math.min(minSupportCount, Math.ceil(N * 0.6)));
   const cfg = { minVotes, refineFrames, minDensity, minSupport, maxPeaksPerPair, absentVoteFrac,
                 maxOccurrenceSeconds };
-
   const refList = referenceIndex !== null
     ? [referenceIndex]
-    : chooseReferences(maps, episodes, Math.min(referenceTrials, N));
+    : chooseReferences(maps, episodes, Math.min(referenceTrials, N), df);
 
+  return { episodes, maps, cfg, refList, N, minCount, minSupport, recurringHashes: recurring.size };
+}
+
+export function finishDiscovery(prepared, runs, opts = {}) {
+  const { rankBy = 'support', maxAssets = null, minVotes = 12 } = opts;
+  // A reference run is not only its best asset. A run that finds the intro and
+  // the ending is more useful than one that finds one slightly stronger asset
+  // and misses the other. Rank runs by their two strongest candidate scores,
+  // while keeping every candidate from the winning run.
+  const selectionScore = (run) => run.candidates
+    .map((c) => c.supportFraction * c.meanVotes)
+    .sort((a, b) => b - a)
+    .slice(0, 2)
+    .reduce((a, b) => a + b, 0);
   let bestRun = null;
+  let bestSelection = -1;
   const tried = [];
-  for (const r of refList) {
-    const run = extractForReference(episodes, maps, r, cfg);
+  for (const run of runs) {
     tried.push({ referenceId: run.referenceId, candidates: run.candidates.length, score: Number(run.score.toFixed(1)) });
-    if (!bestRun || run.score > bestRun.score) bestRun = run;
+    const selection = selectionScore(run);
+    if (selection > bestSelection) { bestSelection = selection; bestRun = run; }
   }
 
   // Rank. 'support' answers "what are the N most common clips?"; 'kind' biases
@@ -502,13 +492,19 @@ export function discover(episodes, opts = {}) {
     ...bestRun,
     candidates: maxAssets ? cands.slice(0, maxAssets) : cands,
     totalCandidates: cands.length,
-    minCount,
-    minSupport,
+    minCount: prepared.minCount,
+    minSupport: prepared.minSupport,
     rankBy,
     referenceTrials: tried,
-    recurringHashes: recurring.size,
+    recurringHashes: prepared.recurringHashes,
     minVotes,
   };
+}
+
+export function discover(episodes, opts = {}) {
+  const prepared = prepareDiscovery(episodes, opts);
+  const runs = prepared.refList.map((r) => extractForReference(prepared.episodes, prepared.maps, r, prepared.cfg));
+  return finishDiscovery(prepared, runs, opts);
 }
 
 export function formatTime(s) {

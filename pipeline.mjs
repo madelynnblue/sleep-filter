@@ -98,8 +98,15 @@ export async function analyzeOne(source, id, opts = {}) {
   // is opt-out rather than unconditional: `cfa: false` skips it. `dialog` costs
   // ~1.3s per 22-minute episode on top of that and its only job is to protect
   // proposed music from being cut, so it is on for the same reason.
+  // `segments: false` is the themes-only mode: chroma + fingerprints are all
+  // discovery needs, so skip the general-music feature/CFA/dialog passes. The
+  // analyzer's finish() already knows how to omit them; this is the switch that
+  // wires it through from the CLI.
+  const segments = opts.segments !== false;
   const analyzer = new EpisodeAnalyzer({
-    id, shares: opts.shares, cfa: opts.cfa !== false, dialog: opts.dialog !== false,
+    id, shares: opts.shares,
+    cfa: segments && opts.cfa !== false,
+    dialog: segments && opts.dialog !== false,
   });
   const t0 = performance.now();
   const { info, chunks, backend } = await openAudioFile(source, opts.decode);
@@ -120,7 +127,7 @@ export async function analyzeOne(source, id, opts = {}) {
   // finish() must be given onProgress too: decode is only part of the work, so
   // without this the meter stops at the decode share and jumps to 100 when the
   // worker's 'done' message lands.
-  const analysis = analyzer.finish({ onProgress: opts.onProgress });
+  const analysis = analyzer.finish({ segments, onProgress: opts.onProgress });
   analyzer.timings.decode = decodeMs;
   analysis.timings = analyzer.timings;
   analysis.info = info;
@@ -347,40 +354,55 @@ export async function renderCutFile(source, ranges, opts = {}) {
   const head = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
   const container = opts.container ?? sniffContainer(head);
   const ebml = container === 'matroska' || container === 'webm';
+  const wantVideo = !!opts.video;
 
-  if (opts.video && ebml) {
-    // Our cutter works on ISO-BMFF sample tables. An MKV/WebM video is moved
-    // through MP4 losslessly, cut there, and moved back to its own container:
-    // this is why the output can be the same format as the input without
-    // writing a Matroska muxer ourselves. The conversions are forced copies;
-    // a codec that cannot be copied fails loudly rather than being transcoded.
-    const mp4 = await remuxMedia(blob, 'mp4');
-    const cut = await cutMp4File(mp4, ranges, { ...opts, video: true });
+  if (ebml) {
+    // Our cutter works on ISO-BMFF sample tables. An MKV/WebM file — video or
+    // audio-only — is moved through MP4 losslessly, cut there, and moved back
+    // to its own container. The conversions are forced copies; a codec that
+    // cannot be copied fails loudly rather than being transcoded.
     const target = container === 'webm' ? 'webm' : 'mkv';
-    const out = await remuxMedia(cut.out, target);
+    const mp4 = await remuxMedia(blob, 'mp4');
+    const cut = await cutMp4File(mp4, ranges, { ...opts, video: wantVideo });
+    const cutBytes = cut.out ?? cut.bytes;
+    if (!cutBytes) throw new Error('cut produced no output');
+    const cutBlob = cutBytes instanceof Blob ? cutBytes : new Blob([cutBytes], { type: 'video/mp4' });
+    const out = await remuxMedia(cutBlob, target);
     return {
       out,
-      info: { ...cut.info, container, outputExtension: target },
+      info: { ...cut.info, container, outputExtension: target, video: wantVideo },
     };
   }
 
-  if (opts.video && container === 'mp4') {
-    const cut = await cutMp4File(blob, ranges, opts);
+  if (container === 'mp4') {
+    if (wantVideo) {
+      const cut = await cutMp4File(blob, ranges, opts);
+      if (opts.outputFormat === 'mov') {
+        const out = await remuxMedia(cut.out, 'mov');
+        return { out, info: { ...cut.info, container: 'mov', outputExtension: 'mov' } };
+      }
+      if (opts.outputFormat === 'm4v') {
+        return { out: cut.out, info: { ...cut.info, outputExtension: 'm4v' } };
+      }
+      return { out: cut.out, info: cut.info };
+    }
+    // Audio-only ISO-BMFF: cutAudio produces an M4A. When the caller wants the
+    // original container (in-place CLI replacement), remux back to MOV/MP4.
+    const cut = cutFile(new Uint8Array(await blob.arrayBuffer()), ranges, opts);
     if (opts.outputFormat === 'mov') {
-      const out = await remuxMedia(cut.out, 'mov');
+      const out = await remuxMedia(new Blob([cut.bytes], { type: 'audio/mp4' }), 'mov');
       return { out, info: { ...cut.info, container: 'mov', outputExtension: 'mov' } };
     }
-    if (opts.outputFormat === 'm4v') {
-      return { out: cut.out, info: { ...cut.info, outputExtension: 'm4v' } };
+    if (opts.outputFormat === 'mp4' || opts.outputFormat === 'm4v') {
+      const out = await remuxMedia(new Blob([cut.bytes], { type: 'audio/mp4' }), 'mp4');
+      return { out, info: { ...cut.info, container: 'mp4', outputExtension: opts.outputFormat } };
     }
-    return { out: cut.out, info: cut.info };
+    return { out: new Blob([cut.bytes], { type: 'audio/mp4' }), info: cut.info };
   }
 
-  // The slice-based video path only makes sense for a File/Blob. An ArrayBuffer
-  // has no size and would silently read as zero, so take the byte path there.
   const bytes = source instanceof Uint8Array
     ? source
-    : new Uint8Array(await source.arrayBuffer());
+    : new Uint8Array(await blob.arrayBuffer());
   const { bytes: out, info } = cutFile(bytes, ranges, opts);
   return { out, info };
 }

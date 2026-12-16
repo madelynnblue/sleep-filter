@@ -32,6 +32,17 @@
       "env": {
         "node": true
       }
+    },
+    {
+      "files": [
+        "cli.mjs",
+        "cli-worker.mjs",
+        "cli-discovery.mjs",
+        "cli-discovery-worker.mjs"
+      ],
+      "env": {
+        "node": true
+      }
     }
   ]
 }

@@ -19,6 +19,21 @@ import {
 const $ = (id) => document.getElementById(id);
 
 /**
+ * Local CLI mode. The Node CLI serves this page plus an /api/config endpoint
+ * that flips it into "files were scanned for you" mode: no upload controls,
+ * no WebCodecs requirement (the server analyses with ffmpeg), and cutting goes
+ * back to the server instead of a directory picker.
+ */
+let CLI = null;
+try {
+  const r = await fetch(new URL('api/config', location.href));
+  if (r.ok) {
+    const c = await r.json();
+    if (c?.cli) CLI = c;
+  }
+} catch { /* static hosting: no CLI endpoint */ }
+
+/**
  * Cold-start stage splits for the progress meter, before anything is measured.
  *
  * The split belongs to the DECODER, not to this code, so there is no single
@@ -71,6 +86,24 @@ function storedShares() {
   }
 }
 
+function apiUrl(path, params = {}) {
+  const url = new URL(path, location.href);
+  if (CLI?.token) url.searchParams.set('token', CLI.token);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  return url;
+}
+
+async function apiJson(path, opts = {}, params = {}) {
+  const r = await fetch(apiUrl(path, params), opts);
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error ?? `${r.status} ${r.statusText}`);
+  return body;
+}
+
+const fileUrl = (id) => String(apiUrl('./api/file', { id }));
+const clipUrl = (id, start, end) =>
+  String(apiUrl('./api/clip', { id, start: String(start), end: String(end) }));
+
 const state = {
   files: [],          // { id, file, status, progress, error }
   analyses: [],
@@ -85,6 +118,7 @@ const state = {
   sharesLogged: new Set(), // backends whose split has been reported to the console
   collapsed: new Set(),
   outDir: null,
+  remote: null,       // CLI mode: { root, backup }
 };
 
 /** The stage split to analyse `file` with: what we measured, else the default. */
@@ -114,7 +148,7 @@ const hasFS = typeof window.showDirectoryPicker === 'function';
 
 // Only speak up when something is actually wrong. If WebCodecs is missing,
 // decoding cannot work at all and the user needs to know why.
-if (!hasWebCodecs) {
+if (!hasWebCodecs && !CLI) {
   $('capability').hidden = false;
   $('capability').textContent = 'Decoding needs WebCodecs. Use Chrome, Edge or Safari 16.4+.';
 }
@@ -149,8 +183,8 @@ async function workersHaveWebCodecs() {
   });
 }
 
-const workersDecode = hasWebCodecs && await workersHaveWebCodecs();
-if (hasWebCodecs && !workersDecode) {
+const workersDecode = !CLI && hasWebCodecs && await workersHaveWebCodecs();
+if (!CLI && hasWebCodecs && !workersDecode) {
   $('capability').hidden = false;
   $('capability').textContent =
     'This browser gives WebCodecs to the page but not to workers, so files are analysed ' +
@@ -160,13 +194,18 @@ if (hasWebCodecs && !workersDecode) {
 
 /* --------------------------------------------------------- file input -- */
 
-$('drop').onclick = () => $('files').click();
-$('files').onchange = (e) => addFiles([...e.target.files]);
+if (CLI) {
+  $('drop').hidden = true;
+  $('files').disabled = true;
+} else {
+  $('drop').onclick = () => $('files').click();
+  $('files').onchange = (e) => addFiles([...e.target.files]);
 
-const drop = $('drop');
-drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
-drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); addFiles([...e.dataTransfer.files]); };
+  const drop = $('drop');
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); addFiles([...e.dataTransfer.files]); };
+}
 
 function addFiles(files) {
   let added = 0;
@@ -190,6 +229,7 @@ function addFiles(files) {
  * with no tags simply keeps showing its id.
  */
 async function loadTitle(entry) {
+  if (!entry.file) return;             // CLI entries are metadata-only
   try {
     const title = await readTitleTag(entry.file);
     if (title && entry.title !== title) {
@@ -204,15 +244,19 @@ const statusLabel = (f) => (f.status === 'done' ? 'analysed'
   : f.status === 'error' ? `error: ${f.error}`
   : 'queued');
 
+const fileSize = (f) => f.size ?? f.file?.size ?? 0;
+
 function fileRow(f) {
+  const remove = CLI ? '' :
+    `<button class="x" type="button" data-id="${esc(f.id)}" ` +
+    `title="Remove this file" aria-label="Remove ${esc(f.id)}">×</button>`;
   return `<li data-id="${esc(f.id)}" data-tag="${esc(f.title ?? '')}">` +
     `${playButton(`ep:${f.id}`, 'Play this episode')}` +
     `<span class="id">${esc(f.id)}` +
     (f.title ? `<span class="tag">${esc(f.title)}</span>` : '') + `</span>` +
-    `<span class="sz">${(f.file.size / 1e6).toFixed(1)} MB</span>` +
+    `<span class="sz">${(fileSize(f) / 1e6).toFixed(1)} MB</span>` +
     `<span class="st ${f.status}">${esc(statusLabel(f))}</span>` +
-    `<button class="x" type="button" data-id="${esc(f.id)}" ` +
-    `title="Remove this file" aria-label="Remove ${esc(f.id)}">×</button></li>`;
+    remove + `</li>`;
 }
 
 function renderFiles() {
@@ -264,9 +308,9 @@ function renderProgress() {
   el.hidden = !files.some((f) => f.status === 'queued' || f.status === 'running');
   if (el.hidden) return;
 
-  const total = files.reduce((s, f) => s + f.file.size, 0) || 1;
+  const total = files.reduce((s, f) => s + fileSize(f), 0) || 1;
   const done = files.reduce((s, f) =>
-    s + f.file.size * ((f.status === 'done' || f.status === 'error') ? 1 : (f.progress ?? 0)), 0);
+    s + fileSize(f) * ((f.status === 'done' || f.status === 'error') ? 1 : (f.progress ?? 0)), 0);
   $('progressBar').style.width = `${((done / total) * 100).toFixed(1)}%`;
 }
 
@@ -279,6 +323,7 @@ function renderProgress() {
  * option, and it costs nothing because phase 1 is already in memory.
  */
 function removeFile(id) {
+  if (CLI) return;
   state.files = state.files.filter((f) => f.id !== id);
   state.analyses = state.analyses.filter((a) => a.id !== id);
   clearPreviews();
@@ -322,6 +367,12 @@ let rerun = false;
  * never interleave and corrupt `state.analyses`.
  */
 async function autoRun() {
+  // In CLI mode the Node server has already analysed everything; the checkbox
+  // handlers only need to re-run detection, not phase 1.
+  if (CLI) {
+    try { await runDetection(); } catch (err) { setStatus(`Failed: ${err.message}`, true); }
+    return;
+  }
   if (running) { rerun = true; poolWake?.(); return; }
   running = true;
   try {
@@ -534,6 +585,7 @@ async function analyzePool() {
 /* ------------------------------------------------------------ analyse -- */
 
 async function runDetection() {
+  if (CLI) { await cliDetect(true); return; }
   const wantThemes = $('featThemes').checked;
   const topN = Math.max(1, Math.min(20, Number($('topN').value) || 5));
 
@@ -579,6 +631,172 @@ async function runDetection() {
   setStatus(bits.join(' · '));
 }
 
+/* --------------------------------------------------------- CLI mode -- */
+
+/**
+ * Pull the current server detection and render it. The page's local phase-2
+ * helpers are untouched and used only in static mode; CLI mode mirrors their
+ * output shape so the existing render functions stay in charge of the DOM.
+ */
+function pageTopAssets(assets, topN) {
+  if (!CLI?.grouped) return assets.slice(0, topN);
+  const counts = new Map();
+  const out = [];
+  for (const asset of assets) {
+    const key = asset.group ?? '';
+    const n = counts.get(key) ?? 0;
+    if (n >= topN) continue;
+    counts.set(key, n + 1);
+    out.push(asset);
+  }
+  return out;
+}
+
+async function cliDetect(resetSelection = false) {
+  if (!CLI) return;
+  if (resetSelection) state.selected = null;
+  const wantThemes = $('featThemes').checked;
+  const topN = Math.max(1, Math.min(20, Number($('topN').value) || 5));
+  const wantMusic = $('featMusic').checked;
+  const strictnessVal = Math.max(0, Math.min(1, (Number($('strictness').value) || 0) / 100));
+  const selected = state.selected === null ? undefined : [...state.selected];
+  setStatus('Finding music…');
+  const res = await apiJson('./api/detect', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      themes: wantThemes, topN, music: wantMusic, strictness: strictnessVal, selected,
+    }),
+  });
+  state.assets = res.assets ?? [];
+  state.shown = wantThemes ? pageTopAssets(state.assets, topN) : [];
+  const picked = Array.isArray(res.selected) ? res.selected : state.shown.map((_, i) => i);
+  state.selected = new Set(picked.filter((i) => i >= 0 && i < state.shown.length));
+  state.musicSeed = res.musicSeed;
+  state.music = (res.music ?? []).map((r) => ({
+    id: r.id,
+    segments: r.segments ?? [],
+    enabled: new Set((r.segments ?? []).map((_, i) => i)),
+    error: r.error,
+    separation: r.separation,
+  }));
+  // Local-only handlers branch on CLI before touching the library; keep it
+  // truthy so any stale guard still behaves.
+  state.library = {};
+  clearPreviews((key) => key.startsWith('theme:') || key.startsWith('music:'));
+  renderClips();
+  renderMatrix();
+  renderMusic();
+  $('verify').hidden = false;
+  $('done').hidden = true;
+  $('videoCut').hidden = !state.analyses.some((a) => a.info?.hasVideo);
+  const failed = state.files.filter((f) => f.status === 'error').length;
+  const bits = [`${state.analyses.length} file(s) analysed`];
+  if (wantThemes && state.analyses.length >= 2) bits.push(`${state.shown.length} clip(s) found`);
+  else if (wantThemes) bits.push('common clips need two files or more');
+  if (failed) bits.push(`${failed} failed`);
+  setStatus(bits.join(' · '));
+}
+
+function cliApplyState(st, initial = false) {
+  state.remote = { root: st.root, backup: st.backup };
+  if (!CLI) return;
+  CLI.backup = st.backup;
+  CLI.root = st.root;
+  if (initial) {
+    state.files = st.files.map((f) => ({ ...f, file: null, title: null }));
+  } else {
+    const by = new Map(st.files.map((f) => [f.id, f]));
+    for (const f of state.files) {
+      const n = by.get(f.id);
+      if (!n) continue;
+      f.status = n.status;
+      f.progress = n.progress;
+      f.error = n.error;
+      f.hasVideo = n.hasVideo;
+      f.duration = n.duration;
+      f.kind = n.kind;
+      f.size = n.size;
+    }
+  }
+  state.analyses = state.files
+    .filter((f) => f.status === 'done')
+    .map((f) => ({ id: f.id, info: { hasVideo: f.hasVideo } }));
+  renderFiles();
+}
+
+async function cliInit() {
+  if (!CLI) return;
+  $('export').textContent = 'Go';
+  if (CLI.analysisMode === 'themes') {
+    $('featThemes').checked = true;
+    $('featMusic').checked = false;
+    $('featMusic').disabled = true;
+    $('capability').hidden = false;
+    $('capability').textContent =
+      'Themes-only analysis: common themes are available; general music detection is disabled.';
+  }
+  if (CLI.grouped) {
+    const label = document.getElementById('topNLabel');
+    if (label) label.textContent = 'most common clips per group';
+    $('topN').title = 'Top N clips per group';
+  }
+  setStatus('Loading directory…');
+  let st = await apiJson('./api/state');
+  cliApplyState(st, true);
+  $('exportHint').textContent =
+    `Files are replaced in place. Originals move to ${st.backup}.`;
+  setStatus(`Analysing ${st.analysis.done}/${st.analysis.total} file(s)…`);
+  while (!st.analysis.ready) {
+    await new Promise((r) => setTimeout(r, 500));
+    st = await apiJson('./api/state');
+    cliApplyState(st);
+    setStatus(`Analysing ${st.analysis.done}/${st.analysis.total} file(s)…`);
+  }
+  await cliDetect(true);
+}
+
+async function cliExport(perFile) {
+  const files = [...perFile].map(([id, ranges]) => ({ id, ranges }));
+  if (!files.length) return;
+  const backup = state.remote?.backup ?? 'the backup directory';
+  if (!confirm(`Replace ${files.length} file(s) in place? Originals go to ${backup}.`)) return;
+
+  const tb = $('results').querySelector('tbody');
+  tb.innerHTML = '';
+  $('done').hidden = false;
+  const job = await apiJson('./api/cut', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ snap: snapChoice(), files }),
+  });
+  const rangesById = new Map(files.map((f) => [f.id, f.ranges.length]));
+  let last = null;
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 500));
+    last = await apiJson(`./api/jobs/${encodeURIComponent(job.id)}`);
+    const by = new Map((last.results ?? []).map((r) => [r.id, r]));
+    tb.innerHTML = files.map((f) => {
+      const r = by.get(f.id) ?? { status: 'queued' };
+      const removed = r.status === 'done' ? `${(r.removedSeconds ?? 0).toFixed(0)}s` :
+        r.status === 'error' ? 'error' : '…';
+      const output = r.status === 'done' ? `${(r.outputSeconds ?? 0).toFixed(0)}s` : '…';
+      const where = r.status === 'done' ? (r.backup ?? 'done') : (r.error ?? r.status);
+      return `<tr><td>${esc(f.id)}</td><td>${rangesById.get(f.id)}</td>` +
+        `<td>${esc(removed)}</td><td>${esc(output)}</td><td>${esc(where)}</td></tr>`;
+    }).join('');
+    if (last.status === 'done') break;
+  }
+  const done = (last.results ?? []).filter((r) => r.status === 'done');
+  const failed = (last.results ?? []).filter((r) => r.status === 'error');
+  const removed = done.reduce((n, r) => n + (r.removedSeconds ?? 0), 0);
+  $('summary').textContent =
+    `${done.length} file(s) replaced, ${removed.toFixed(0)}s removed. ` +
+    `Originals are in ${last.backup ?? backup}.` +
+    (failed.length ? ` ${failed.length} failed: ${failed.map((f) => `${f.id}: ${f.error}`).join('; ')}.` : '');
+  $('done').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
 /* --------------------------------------------------------- clip list -- */
 
 function renderClips() {
@@ -606,7 +824,7 @@ function renderClips() {
     return `<li>
       <input type="checkbox" class="pick" data-i="${i}" ${state.selected.has(i) ? 'checked' : ''}>
       ${playButton(`theme:${i}`, 'Play an example')}
-      <span class="kind">${a.kind}</span>
+      <span class="kind">${a.group ? `${a.group} · ` : ''}${a.kind}</span>
       <span class="meta">
         ${a.span.toFixed(1)}s &middot;
         in ${a.support}/${a.totalEpisodes ?? state.analyses.length} files &middot;
@@ -617,14 +835,18 @@ function renderClips() {
   }).join('');
 
   $('clips').querySelectorAll('.pick').forEach((el) => {
-    el.onchange = () => {
+    el.onchange = async () => {
       const i = Number(el.dataset.i);
       if (el.checked) state.selected.add(i); else state.selected.delete(i);
       renderMatrix();
       // the ticked clips are the calibration exemplars, so the proposed
       // segments change with them
-      computeMusic();
-      renderMusic();
+      if (CLI) {
+        try { await cliDetect(false); } catch (err) { setStatus(`Failed: ${err.message}`, true); }
+      } else {
+        computeMusic();
+        renderMusic();
+      }
     };
   });
   wirePlayButtons($('clips'));
@@ -664,7 +886,10 @@ function sourceFor(key) {
     const asset = state.shown[Number(a)];
     const region = asset && exampleRegion(asset);
     const found = region && entryFor(region.id);
-    return found ? { file: found.file, start: region.start, end: region.end } : null;
+    if (!found) return null;
+    return CLI
+      ? { remote: true, id: found.id, start: region.start, end: region.end }
+      : { file: found.file, start: region.start, end: region.end };
   }
 
   const entry = entryFor(a);
@@ -673,11 +898,16 @@ function sourceFor(key) {
   if (kind === 'ep') {
     // hand the original file straight to the browser: nothing to decode, and no
     // second copy of a 20-minute episode in memory
-    return { file: entry.file, direct: true };
+    return CLI
+      ? { remote: true, id: entry.id, direct: true }
+      : { file: entry.file, direct: true };
   }
   if (kind === 'music') {
     const seg = state.music.find((x) => x.id === a)?.segments[Number(b)];
-    return seg ? { file: entry.file, start: seg.start, end: seg.end } : null;
+    if (!seg) return null;
+    return CLI
+      ? { remote: true, id: entry.id, start: seg.start, end: seg.end }
+      : { file: entry.file, start: seg.start, end: seg.end };
   }
   return null;
 }
@@ -689,6 +919,13 @@ async function urlFor(key) {
   const src = sourceFor(key);
   if (!src) throw new Error('that audio is no longer available');
 
+  if (src.remote) {
+    const url = src.direct
+      ? fileUrl(src.id)
+      : clipUrl(src.id, src.start, src.end);
+    state.previews.set(key, { url });
+    return url;
+  }
   const url = src.direct
     ? URL.createObjectURL(src.file)
     : URL.createObjectURL((await extractClipWav(src.file, src.start, src.end, { decode: {} })).blob);
@@ -1028,7 +1265,11 @@ function applyStrictness() {
 
 $('strictness').oninput = applyStrictness;
 $('strictness').onchange = () => {
-  if (state.library) { computeMusic(); renderMusic(); }
+  if (CLI) {
+    cliDetect(false).catch((err) => setStatus(`Failed: ${err.message}`, true));
+  } else if (state.library) {
+    computeMusic(); renderMusic();
+  }
 };
 
 {
@@ -1045,6 +1286,7 @@ $('strictness').onchange = () => {
  * user unticks what they want to keep, rather than hunting for what to remove.
  */
 function computeMusic() {
+  if (CLI) return;                      // the server owns detection in CLI mode
   if (!$('featMusic').checked) { state.music = []; return; }
   // Calibrate on the clips being removed when there are any; otherwise fall back
   // to the most foreground-music-like passage each episode has, so this stage
@@ -1265,6 +1507,8 @@ $('export').onclick = async () => {
       return;
     }
 
+    if (CLI) { await cliExport(perFile); return; }
+
     let outDir = null;
     if (hasFS) {
       try { outDir = await window.showDirectoryPicker({ mode: 'readwrite' }); }
@@ -1370,6 +1614,10 @@ $('export').onclick = async () => {
     $('done').hidden = false;
   } finally {
     $('export').disabled = false;
-    $('export').textContent = 'Export…';
+    $('export').textContent = CLI ? 'Go' : 'Export…';
   }
 };
+
+if (CLI) {
+  cliInit().catch((err) => setStatus(`Failed: ${err.message}`, true));
+}

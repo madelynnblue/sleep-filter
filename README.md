@@ -11,9 +11,10 @@ Sleep filter is a website that:
 - cuts the above from audio, or from a video's sound and picture together
 - saves the results back to a directory
 
-It works completely in your browser without any server backend.
-Nothing is uploaded anywhere.
-It's fast and pretty good.
+The web app works completely in your browser without any server backend; nothing
+is uploaded anywhere. A local CLI mode adds a Node server so a directory can be
+scanned and the same interface used without uploading (see below). It's fast and
+pretty good.
 
 Drop some audio or video files in to the box. A video keeps its picture and its
 container when cut; the result has the music's seconds gone from both tracks.
@@ -435,6 +436,76 @@ node scripts/build-site.mjs
 python3 -m http.server 8000 --directory _site    # the published build, byte for byte
 ```
 
+## CLI mode (a directory + local server)
+
+```bash
+node cli.mjs /path/to/shows --analysis themes|full
+                       [--backup DIR] [--cache DIR] [--no-cache]
+                       [--jobs N] [--port N] [--host HOST] [--no-open]
+```
+
+`--analysis` is required:
+
+- `themes`: decode, chroma and fingerprints only. Skips features/CFA/dialog and
+  disables general-music detection in the page. Cached separately from full.
+- `full`: everything, including general music.
+
+Requires **ffmpeg and ffprobe on `PATH`** (Node has no audio decoder; the CLI
+uses audio-decode's ffmpeg backend). `cli.mjs` recursively scans the directory
+for supported video and audio media, ignoring thumbnails/subtitles, starts a
+loopback HTTP server, and opens the page. Analysis, detection, previews and
+cutting run on the Node server; the browser is just the verification UI. No
+upload endpoint exists in this mode.
+
+Phase-1 analyses are cached on disk by default under the OS temp directory,
+`<tmp>/sleep-filter-cache/<hash-of-input-dir>` (so a recreated container's
+empty `/tmp` clears them; use `--cache DIR` for a persistent cache), so restarts
+and page reloads do not re-decode the corpus.
+The cache is keyed by each file's relative path, size, mtime, cache version and
+analysis mode; phase-2 discovery results are cached separately under `assets/`. Writes
+are atomic and a cache write failure is only a warning — the analysis still
+completes. Cache files are disposable (`--no-cache` disables them), and can be
+large (fingerprints are tens of MB per episode). They are invalidated when the
+source file changes. Note `/tmp` is cleared when a container is recreated, not
+necessarily by a plain `docker restart` of the same container.
+
+Clicking **Go** cuts the selected files and **replaces each original in place**,
+keeping its exact filename and container format. Before replacement the original
+is moved to a mirrored backup tree — by default `<dir>-backup` (or `--backup`).
+The new file is written to a temp file beside the original and atomically renamed
+into place; a failed cut leaves the original untouched, and an existing backup is
+never silently overwritten. JPGs, subtitles, and other files in the tree are left
+alone. `--jobs` controls the server worker pool. Its default is derived from the
+machine: the available CPU count and 40% of total RAM at an estimated 500 MB per
+job, whichever is smaller (at least 1); there is no fixed ceiling. `--jobs N`
+overrides it. The CLI also raises Node's default ~4 GB heap to 40% of RAM when
+needed, because a season's retained analyses exceed the default.
+
+Phase-2 common-theme discovery runs automatically in the background as soon as
+phase 1 completes (or the analysis cache is loaded), split across up to
+`min(jobs, 16)` worker threads: each worker keeps a slice of the filtered
+fingerprint maps and returns pair peaks for each reference trial; the main
+thread chooses references and aggregates/ranks the peaks. Reference selection
+uses document-frequency counts rather than an all-pairs scan, and includes the
+first and last episodes as well as the medoid and spread picks so an asset that
+only appears in part of a long run (an opening or closing theme) still gets a
+reference containing it. The winning run is chosen by its two strongest
+candidates rather than only its single best asset, which keeps both themes
+instead of dropping the runner-up. The result is cached under `assets/`, so a
+themes-only page request after this point is effectively instant.
+
+When the input has multiple top-level subdirectories with at least two files
+each (for example `Season 1/`, `Season 2/`, ...), discovery runs separately per
+group and labels each asset with its group; support is shown within that group
+and the top-N setting applies per group. This keeps season-specific versions of
+an opening or closing theme from being averaged into a short common fragment.
+A flat directory or a group layout with too few files falls back to one
+whole-input discovery. Files with no cuts detected are left unchanged.
+
+The analysis worker pool already runs parallel phase-1 jobs; cutting uses a
+`worker_threads` pool in the same server. The static web app (`index.html`
+served normally) keeps its browser-only upload/export path unchanged.
+
 ## Verification
 
 Measured on a 19-episode corpus, and asserted by the test suite:
@@ -460,14 +531,15 @@ WebCodecs decodes MP4/AAC, the phase-1 worker pool runs and transfers its buffer
 back, phase 2 discovers and refines, and the cut writes output files.
 
 ```bash
-npm test                      # lint + hermetic regression + video-export + real-audio integration
+npm test                      # lint + regression + video-export + cli-server + real-audio integration
 npm run lint                  # oxlint alone, ~4 ms
+npm run test:cli              # CLI server tests (skipped without ffmpeg)
 cd audio-decode && npm test   # demux / decode / cut / format / video coverage
 ```
 
-Counts, all green: regression 59, video-export 16, integration 21, formats 47,
-cut 29, demux 41, decode 24, video 58. The video suites generate their own
-H.264/AAC (and VP9/Opus) fixtures with ffmpeg, so they need no corpus.
+Counts, all green: regression 59, video-export 16, cli-server 19, integration
+21, formats 47, cut 29, demux 41, decode 24, video 58. The video/CLI suites
+generate their own fixtures with ffmpeg, so they need no corpus.
 
 `npm test` begins with [oxlint](https://oxc.rs) — one devDependency, a Rust
 binary, 4 ms over the whole tree, configured by `.oxlintrc.json`. It is there
@@ -646,12 +718,14 @@ README.md          this file
 index.html         the page — at the repo root so that it publishes at /
 main.js            page UI: file intake, results, auditions, export
 pipeline.mjs       orchestration shared by the worker pool and the tests
-worker.mjs         phase-1 worker: decode -> chroma / landmarks / features
+worker.mjs         phase-1 browser worker: decode -> chroma / landmarks / features
+cli.mjs            local CLI: directory scan, Node server, in-place cut + backup
+cli-worker.mjs     worker_threads jobs for CLI analysis and cutting
 style.css          page styles
 src/               music-analysis: pure analysis, no I/O, no DOM, no Node
 audio-decode/      encoded bytes -> AudioChunk stream, and lossless cutting
 spike/             the original research code and CLIs (see spike/README.md)
-test/              regression (hermetic) and integration (real audio)
+test/              regression, video export, CLI server, and integration tests
 scripts/           build-site.mjs — assembles _site/ for GitHub Pages
 ```
 

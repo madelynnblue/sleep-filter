@@ -212,7 +212,7 @@ export async function openAudioFile(source, opts = {}) {
       sampleRate: probed?.sampleRate ?? 0,
       channels: probed?.channels ?? 0,
       duration: probed?.duration ?? 0,
-      hasVideo: null,
+      hasVideo: probed?.hasVideo ?? null,
     },
     chunks: () => ff.decodeWithFfmpeg(path, opts),
     _tempPath: res.path ? null : path,

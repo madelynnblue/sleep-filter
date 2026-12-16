@@ -14,20 +14,25 @@
     "./features": "./src/features.mjs",
     "./refine": "./src/refine.mjs"
   },
-  "files": ["src", "README.md"],
+  "files": ["src", "audio-decode", "pipeline.mjs", "main.js", "worker.mjs", "cli.mjs", "cli-worker.mjs", "cli-discovery.mjs", "cli-discovery-worker.mjs", "index.html", "style.css", "favicon.svg", "favicon-32.png", "apple-touch-icon.png", "README.md"],
   "sideEffects": false,
   "engines": { "node": ">=18" },
   "scripts": {
-    "test": "npm run lint && node test/regression.mjs && node test/video-export.mjs && node test/integration.mjs",
+    "test": "npm run lint && node test/regression.mjs && node test/video-export.mjs && node test/cli-server.mjs && node test/integration.mjs",
     "test:unit": "node test/regression.mjs",
     "test:integration": "node test/integration.mjs",
     "spike": "node spike/run-node.mjs",
-    "lint": "oxlint"
+    "lint": "oxlint",
+    "cli": "node cli.mjs",
+    "test:cli": "node test/cli-server.mjs"
   },
   "keywords": ["audio", "music-detection", "audio-segmentation", "browser", "webcodecs", "dsp"],
   "license": "MIT",
   "dependencies": {},
   "devDependencies": {
     "oxlint": "^1.0.0"
+  },
+  "bin": {
+    "sleep-filter": "./cli.mjs"
   }
 }

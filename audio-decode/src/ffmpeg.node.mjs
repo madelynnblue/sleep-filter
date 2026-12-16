@@ -14,20 +14,25 @@ import { spawn, spawnSync } from 'node:child_process';
 
 /** Probe with ffprobe for the container/codec facts the caller may want. */
 export function probe(file) {
-  const r = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
-    '-show_entries', 'stream=codec_name,sample_rate,channels,duration',
+  // Do not restrict to the audio stream: the caller also needs to know whether
+  // the file has a picture (the page decides whether to show the video-cut
+  // option from `hasVideo`, and the CLI decides which cutter to use).
+  const r = spawnSync('ffprobe', ['-v', 'error',
+    '-show_entries', 'stream=codec_type,codec_name,sample_rate,channels,duration',
     '-show_entries', 'format=duration,format_name',
     '-of', 'json', file], { encoding: 'utf8', maxBuffer: 1 << 28 });
   if (r.status !== 0) return null;
   try {
     const j = JSON.parse(r.stdout);
-    const s = j.streams?.[0] ?? {};
+    const streams = j.streams ?? [];
+    const s = streams.find((x) => x.codec_type === 'audio') ?? {};
     return {
       codec: s.codec_name ?? null,
       sampleRate: Number(s.sample_rate) || 0,
       channels: Number(s.channels) || 0,
       duration: Number(s.duration ?? j.format?.duration) || 0,
       format: j.format?.format_name ?? null,
+      hasVideo: streams.some((x) => x.codec_type === 'video'),
     };
   } catch { return null; }
 }
